@@ -2,9 +2,9 @@
 """Prepare a validated FARM RGB-D scene from PINHOLE COLMAP and a 3DGS PLY.
 
 The selected image list is the contract: names are resolved exactly, kept in
-file order, and never re-selected here.  Dense expected depth is rendered from
-the aligned Gaussian scene while the RGB stream is copied from the original
-COLMAP images.  A small, distributed alignment gate is evaluated before the
+file order, and never re-selected here. Dense depth (expected by default,
+optionally compositing-weighted median) is rendered from the aligned Gaussian
+scene while RGB is copied from the original COLMAP images.  A small, distributed alignment gate is evaluated before the
 remaining views are rendered so a wrong COLMAP/PLY pair fails early.
 
 The script is intentionally independent of factory naming and rig geometry.
@@ -94,6 +94,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--camera-alignment", choices=("off", "rig"), default="off")
     parser.add_argument("--sh-degree", type=int, choices=(0, 1, 2, 3), default=3)
     parser.add_argument("--alpha-min", type=float, default=0.05)
+    parser.add_argument(
+        "--depth-statistic",
+        choices=("expected", "median"),
+        default="expected",
+        help="Experimental median uses the same complete Gaussian projection; no physical accuracy claim.",
+    )
     parser.add_argument("--depth-min-m", type=float, default=0.05)
     parser.add_argument("--depth-max-m", type=float, default=80.0)
     parser.add_argument("--radius-clip", type=float, default=0.25)
@@ -396,8 +402,15 @@ def load_gaussians(path: Path, device: Any, sh_degree: int) -> dict[str, Any]:
 
 
 def render_gaussians(
-    gaussians: Mapping[str, Any], view: View, K: np.ndarray, width: int, height: int,
-    args: argparse.Namespace, device: Any,
+    gaussians: Mapping[str, Any],
+    view: View,
+    K: np.ndarray,
+    width: int,
+    height: int,
+    args: argparse.Namespace,
+    device: Any,
+    *,
+    depth_audit: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     try:
         import torch
@@ -410,20 +423,41 @@ def render_gaussians(
         args.depth_min_m, args.depth_max_m, args.meters_per_scene_unit
     )
     with torch.inference_mode():
-        render, alpha, _ = rasterization(
-            means=gaussians["means"], quats=gaussians["quats"], scales=gaussians["scales"],
-            opacities=gaussians["opacities"], colors=gaussians["colors"],
-            viewmats=view_matrix, Ks=intrinsic, width=width, height=height,
-            near_plane=near_scene, far_plane=far_scene,
-            radius_clip=args.radius_clip, sh_degree=args.sh_degree if args.sh_degree > 0 else None,
-            packed=True, render_mode="RGB+ED", rasterize_mode="antialiased",
+        render, alpha, metadata = rasterization(
+            means=gaussians["means"],
+            quats=gaussians["quats"],
+            scales=gaussians["scales"],
+            opacities=gaussians["opacities"],
+            colors=gaussians["colors"],
+            viewmats=view_matrix,
+            Ks=intrinsic,
+            width=width,
+            height=height,
+            near_plane=near_scene,
+            far_plane=far_scene,
+            radius_clip=args.radius_clip,
+            sh_degree=args.sh_degree if args.sh_degree > 0 else None,
+            packed=True,
+            render_mode="RGB+ED",
+            rasterize_mode="antialiased",
         )
     rendered_rgb = render[0, ..., :3].float().cpu().numpy()
     raw_depth_scene = render[0, ..., 3].float().cpu().numpy().astype(np.float32)
+    alpha_np = alpha[0, ..., 0].float().cpu().numpy().astype(np.float32)
+    statistic = getattr(args, "depth_statistic", "expected")
+    if statistic == "median":
+        from farm_runtime.rendered_depth import median_depth_from_rasterization
+
+        raw_depth_scene, audit = median_depth_from_rasterization(
+            metadata, raw_depth_scene, alpha_np, roi=alpha_np >= args.alpha_min
+        )
+        if depth_audit is not None:
+            depth_audit.update(audit)
+    elif statistic != "expected":
+        raise ValueError(f"Unsupported depth statistic: {statistic}")
     raw_depth = scene_depth_to_metres(
         raw_depth_scene, args.meters_per_scene_unit
     )
-    alpha_np = alpha[0, ..., 0].float().cpu().numpy().astype(np.float32)
     valid = (
         np.isfinite(raw_depth) & (raw_depth >= args.depth_min_m) &
         (raw_depth <= args.depth_max_m) & (alpha_np >= args.alpha_min)
@@ -542,7 +576,7 @@ def make_qa_panel(source: np.ndarray, rendered_rgb: np.ndarray, depth: np.ndarra
     render_bgr = cv2.cvtColor(np.clip(rendered_rgb * 255, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
     difference = cv2.absdiff(source, render_bgr)
     tiles = [source, render_bgr, depth_colour(depth), difference]
-    labels = ("source RGB", "3DGS RGB", "expected depth", "absolute RGB difference")
+    labels = ("source RGB", "3DGS RGB", "rendered depth", "absolute RGB difference")
     for tile, label in zip(tiles, labels, strict=True):
         cv2.rectangle(tile, (0, 0), (tile.shape[1], 30), (8, 12, 18), -1)
         cv2.putText(tile, label, (10, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (245, 245, 245), 1, cv2.LINE_AA)
@@ -644,6 +678,16 @@ def build_run_fingerprint(
             "source_images_sha256": source_digest,
         },
     }
+    # Absence of this field denotes the historic expected-depth preparation.
+    # Preserve its fingerprint; a median run must never reuse expected checkpoints.
+    if getattr(args, "depth_statistic", "expected") != "expected":
+        payload["config"]["depth_statistic"] = args.depth_statistic
+        depth_source = (
+            Path(__file__).resolve().parents[1] / "src/farm_runtime/rendered_depth.py"
+        )
+        payload["depth_source_sha256"] = hashlib.sha256(
+            depth_source.read_bytes()
+        ).hexdigest()
     if getattr(args, "camera_alignment", "off") == "rig":
         runtime = Path(__file__).resolve().parents[1] / "src" / "farm_runtime"
         payload["registration_source_sha256"] = {
@@ -828,7 +872,16 @@ def write_contact_sheet(panel_paths: Sequence[Path], output: Path) -> None:
         raise RuntimeError("No QA panels were available for the contact sheet")
     header = np.full((90, panels[0].shape[1], 3), (16, 21, 29), dtype=np.uint8)
     cv2.putText(header, "COLMAP + 3DGS ALIGNMENT QA", (30, 48), cv2.FONT_HERSHEY_SIMPLEX, 1.15, (245, 245, 245), 2, cv2.LINE_AA)
-    cv2.putText(header, "distributed views: source | render | expected depth | RGB difference", (32, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (120, 205, 245), 1, cv2.LINE_AA)
+    cv2.putText(
+        header,
+        "distributed views: source | render | rendered depth | RGB difference",
+        (32, 76),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (120, 205, 245),
+        1,
+        cv2.LINE_AA,
+    )
     atomic_write_jpeg(output, np.concatenate([header, *panels], axis=0), 93)
 
 
@@ -878,7 +931,7 @@ def write_dashboard(
     axes[0, 1].plot(depth_ratio, color="#35c5df", linewidth=1.1)
     axes[0, 1].axhline(qa_result["thresholds"]["min_valid_depth_ratio"], color="#f4b63e", linestyle="--")
     axes[0, 1].set_ylim(0, 1.02)
-    axes[0, 1].set_title("Dense expected-depth coverage")
+    axes[0, 1].set_title("Dense rendered-depth coverage")
     axes[0, 1].set_xlabel("selected view order")
     axes[0, 1].set_ylabel("valid pixel ratio")
 
@@ -1160,7 +1213,17 @@ def run(args: argparse.Namespace) -> int:
                 source_seconds = time.perf_counter() - source_started
                 torch.cuda.reset_peak_memory_stats(device)
                 raster_started = time.perf_counter()
-                rendered_rgb, depth, alpha = render_gaussians(gaussians, view, K, width, height, args, device)
+                depth_audit = {}
+                rendered_rgb, depth, alpha = render_gaussians(
+                    gaussians,
+                    view,
+                    K,
+                    width,
+                    height,
+                    args,
+                    device,
+                    depth_audit=depth_audit,
+                )
                 torch.cuda.synchronize(device)
                 raster_seconds = time.perf_counter() - raster_started
                 view_peak = int(torch.cuda.max_memory_allocated(device))
@@ -1180,6 +1243,8 @@ def run(args: argparse.Namespace) -> int:
                     },
                     "peak_vram_bytes": view_peak,
                 }
+                if depth_audit:
+                    stat["depth_rasterization"] = depth_audit
                 if selected_index in qa_set:
                     stat["sparse_depth"] = sparse_depth_alignment_metrics(
                         depth,
@@ -1247,7 +1312,8 @@ def run(args: argparse.Namespace) -> int:
             })
         cameras = list(dict.fromkeys(frame["camera"] for frame in frames))
         frames_index = {
-            "schema_version": "farm_frames_json_v1", "scene_id": args.scene_id,
+            "schema_version": "farm_frames_json_v1",
+            "scene_id": args.scene_id,
             "timestamp_contract": {
                 "timestamp_ns": "synthetic processing order at nominal_hz; not elapsed video time",
                 "physical_timestamp": "capture-group key shared by simultaneous cameras; not a measured time",
@@ -1258,7 +1324,11 @@ def run(args: argparse.Namespace) -> int:
             "pose_translation_units": "metres",
             "meters_per_scene_unit": args.meters_per_scene_unit,
             "source_coordinate_units": "COLMAP/3DGS scene units",
-            "depth_source": "3DGS gsplat expected-depth (RGB+ED), alpha-filtered",
+            "depth_source": (
+                "3DGS gsplat compositing-weighted median contributor depth, alpha-filtered"
+                if getattr(args, "depth_statistic", "expected") == "median"
+                else "3DGS gsplat expected-depth (RGB+ED), alpha-filtered"
+            ),
             "camera_registration": registration,
             "identity_contract": {
                 "regex": args.identity_regex,
@@ -1268,9 +1338,16 @@ def run(args: argparse.Namespace) -> int:
             },
             "selection_contract": {
                 "selected_names": str(args.selected_names.resolve()),
-                "exact_order_preserved": True, "count": len(selected_names),
-                "requested_count": len(source_paths) if registration is None else registration["source_views"],
-                "omitted_timestamps": [] if registration is None else registration["omitted_timestamps"],
+                "exact_order_preserved": True,
+                "count": len(selected_names),
+                "requested_count": (
+                    len(source_paths)
+                    if registration is None
+                    else registration["source_views"]
+                ),
+                "omitted_timestamps": (
+                    [] if registration is None else registration["omitted_timestamps"]
+                ),
             },
             "frames": frames,
         }

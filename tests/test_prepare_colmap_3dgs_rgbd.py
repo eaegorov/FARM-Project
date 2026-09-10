@@ -274,3 +274,25 @@ def test_dual_colmap_formats_and_pycolmap_indexed_point_map(tmp_path):
     xys, depths = _sparse_observations(image, reconstruction, np.eye(4))
     assert np.allclose(xys, [[12.0, 14.0]])
     assert np.allclose(depths, [3.0])
+
+
+def test_depth_statistic_separates_cache_without_invalidating_legacy(tmp_path):
+    from prepare_colmap_3dgs_rgbd import build_run_fingerprint
+
+    model = tmp_path / "model"
+    model.mkdir()
+    for name in ("cameras", "images", "points3D"):
+        (model / f"{name}.bin").write_bytes(b"fixture")
+    ply, image = tmp_path / "cloud.ply", tmp_path / "view.jpg"
+    ply.write_bytes(b"fixture")
+    image.write_bytes(b"fixture")
+    args = SimpleNamespace(colmap_model=model, ply=ply, fingerprint_content=True)
+    legacy, _ = build_run_fingerprint(args, [image.name], [image])
+    args.depth_statistic = "expected"
+    expected, _ = build_run_fingerprint(args, [image.name], [image])
+    assert expected == legacy
+    args.depth_statistic = "median"
+    median, metadata = build_run_fingerprint(args, [image.name], [image])
+    assert median != expected
+    assert metadata["config"]["depth_statistic"] == "median"
+    assert len(metadata["depth_source_sha256"]) == 64
