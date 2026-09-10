@@ -545,3 +545,26 @@ def test_local_negative_policy_rejects_whole_view_suppression(tmp_path):
     with pytest.raises(ValueError, match="ordinary background"):
         remeasure_whole_object_evidence(whole_run_fixture(tmp_path), {}, {}, {}, None,
             config(), missing_member_negatives=True, incomplete_views_unknown=True)
+
+
+def test_identity_only_coalescing_preserves_all_gaussian_evidence():
+    from farm_runtime.quality.scope_assembly import coalesce_owned_memberships
+    bank = dict(object_ids=np.array([4,8,9],np.int32),indptr=np.array([0,2,4,5]),
+                indices=np.array([10,30,20,40,90]),confidence=np.array([.7,.8,.9,.6,.5],np.float32),
+                timestamp_support=np.array([2,3,4,2,5],np.int16))
+    out=coalesce_owned_memberships(bank,{4:[4,8]})
+    assert out['object_ids'].tolist()==[4,9]
+    assert out['indices'].tolist()==[10,20,30,40,90]
+    assert out['timestamp_support'].tolist()==[2,4,3,2,5]
+    assert np.array_equal(out['confidence'],bank['confidence'][[0,2,1,3,4]])
+    assert np.array_equal(out['indices'][-1:],bank['indices'][-1:])
+    bad=dict(bank,indices=np.array([10,30,10,40,90]))
+    with pytest.raises(ValueError,match='exclusive'):coalesce_owned_memberships(bad,{4:[4,8]})
+    with pytest.raises(ValueError,match='disjoint'):coalesce_owned_memberships(bank,{4:[4,8],9:[9,8]})
+
+
+def test_identity_preservation_does_not_drop_secondary_review_provenance():
+    from farm_runtime.quality.scope_assembly import main
+    with pytest.raises(ValueError,match='legacy identity review'):
+        main(['--catalog','unused.json','--families','unused.json','--output','unused-output',
+              '--preserve-memberships','--identity-review','another-review.json'])

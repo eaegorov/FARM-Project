@@ -3,6 +3,7 @@
 Families reuse a single original evidence row per Gaussian. They never sum
 physical timestamps, fill a bounding-box volume, or bypass native lift gates.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -389,8 +390,6 @@ def collapse_family_evidence(evidence, families, config, timestamp_sets):
     return result, audit
 
 
-
-
 def whole_object_run(run, families):
     """Group source observations without changing their mask paths or split.
 
@@ -580,10 +579,207 @@ def load_evidence_cache(path, objects):
             **{f: z[f"{g}_{f}"].copy() for f in FIELDS}) for g in z["object_ids"]}
 
 
+def coalesce_owned_memberships(bank, families):
+    """Rename proven aliases while preserving every owned Gaussian row exactly.
+
+    This operation changes identity, never point selection or timestamp counts.
+    It is intentionally separate from evidence pooling and connected growth.
+    """
+    ids = [int(g) for g in bank["object_ids"]]
+    if len(ids) != len(set(ids)) or len(np.unique(bank["indices"])) != len(
+        bank["indices"]
+    ):
+        raise ValueError("exclusive unique source memberships required")
+    member_ids = [g for members in families.values() for g in members]
+    if len(member_ids) != len(set(member_ids)) or any(
+        p not in members for p, members in families.items()
+    ):
+        raise ValueError("disjoint parent-containing families required")
+    canonical = {g: p for p, members in families.items() for g in members}
+    # Empty catalog objects need not have a bank row; they may still be aliases.
+    positions = {}
+    for j, g in enumerate(ids):
+        positions.setdefault(canonical.get(g, g), []).extend(
+            range(int(bank["indptr"][j]), int(bank["indptr"][j + 1]))
+        )
+    new_ids = sorted(positions)
+    order = []
+    indptr = [0]
+    for g in new_ids:
+        selected = np.asarray(positions[g], np.int64)
+        selected = selected[np.argsort(bank["indices"][selected], kind="stable")]
+        order.extend(selected.tolist())
+        indptr.append(len(order))
+    order = np.asarray(order, np.int64)
+    return dict(
+        object_ids=np.asarray(new_ids, bank["object_ids"].dtype),
+        indptr=np.asarray(indptr, bank["indptr"].dtype),
+        **{
+            k: bank[k][order].copy()
+            for k in ("indices", "confidence", "timestamp_support")
+        },
+    )
+
+
+def preserve_catalog_memberships(
+    args, catalog, review, run, native, families, selection_audit
+):
+    """Apply a reviewed identity correction without enabling geometric growth."""
+    from farm_runtime.native_object_geometry import fit_native_obb
+    from tools.farm_shaper_bridge.common import open_graphdeco_ply
+
+    started = time.monotonic()
+    descriptor = dict(catalog["native_mask_bank"])
+    descriptor["path"] = str(args.catalog.parent / descriptor["path"])
+    with np.load(checked_file(descriptor), allow_pickle=False) as data:
+        original = {k: data[k].copy() for k in data.files}
+    merged = coalesce_owned_memberships(original, families)
+    old_rows = {int(g): i for i, g in enumerate(original["indices"])}
+    order = np.asarray([old_rows[int(g)] for g in merged["indices"]], np.int64)
+    for field in ("indices", "confidence", "timestamp_support"):
+        if not np.array_equal(merged[field], original[field][order]):
+            raise AssertionError(
+                "identity-only assembly altered source membership evidence"
+            )
+    args.output.mkdir(parents=True)
+    bank_path = args.output / "object_masks.npz"
+    np.savez_compressed(bank_path, **merged)
+    canonical = {g: p for p, members in families.items() for g in members}
+    absorbed = set(canonical) - set(families)
+    source_objects = {o.object_id: o for o in run.objects}
+    members = members_from_bank(merged)
+    gs = (
+        lift.load_gaussians(
+            open_graphdeco_ply(checked_file(catalog["source_ply"])),
+            run.meters_per_scene_unit,
+        )
+        if families
+        else None
+    )
+    positions = {int(g): i for i, g in enumerate(merged["object_ids"])}
+    source_rows = {o["object_id"]: o for o in catalog["objects"]}
+    geometry = json.loads(checked_file(catalog["object_id_namespace"]["geometry"]).read_text())
+    geometry_groups = {g["id"]: g for g in geometry["groups"]}
+    geometry_nodes = {n["id"]: n for n in geometry["nodes"]}
+    objects = []
+    for item in catalog["objects"]:
+        oid = item["object_id"]
+        if oid in absorbed:
+            continue
+        row = deepcopy(item)
+        if oid in families:
+            indices = members.get(oid, np.empty(0, np.int64))
+            obb = None
+            if len(indices):
+                j = positions[oid]
+                weights = merged["confidence"][
+                    merged["indptr"][j] : merged["indptr"][j + 1]
+                ]
+                obb = fit_native_obb(
+                    gs.means_m[indices],
+                    gs.opacity_cpu[indices] * weights,
+                    source_objects[oid].rotation,
+                )
+            row.update(
+                native_gaussians=len(indices),
+                observed_obb=obb,
+                object_family=dict(
+                    member_ids=families[oid],
+                    policy="reviewed_identity_only_original_memberships",
+                    family_review=describe_file(args.families),
+                ),
+            )
+            row["candidate_labels"] = sorted({label for member in families[oid]
+                                               for label in source_rows[member]["candidate_labels"]})
+            row["independent_timestamps"] = len({geometry_nodes[n]["timestamp"]
+                                                  for member in families[oid]
+                                                  for n in geometry_groups[member]["members"]})
+            row["native_independent_timestamps"] = len({run.frame(o.image_id).physical_timestamp
+                                                         for member in families[oid]
+                                                         for o in source_objects[member].observations})
+            row["alternative_scope"] = None
+        objects.append(row)
+    result = deepcopy(catalog)
+    result.update(
+        schema="farm.quality-object-assembly.v1",
+        objects=objects,
+        native_mask_bank=dict(describe_file(bank_path), path=bank_path.name),
+        source_catalog=describe_file(args.catalog),
+        part_records_preserved_in=describe_file(args.catalog),
+        source_native_input=native["input"],
+        native_bank_stage="identity_only_scope_assembly",
+        native_bank_source=describe_file(bank_path),
+        source_native_output=result.pop("native_output"),
+        status="DEVELOPMENT_IDENTITY_ONLY_ASSEMBLY",
+        source_memberships_preserved_exactly=True,
+        physical_ownership_assigned=False,
+        release_eligible=False,
+    )
+    result["scope_relations"] = remap_scope_relations(
+        catalog.get("scope_relations", []), canonical
+    )
+    # Preserve unrelated records verbatim, including their geometry and quality.
+    changed = {r["object_id"] for r in objects if r["object_id"] in families}
+    updated = refresh_object_quality(
+        [deepcopy(r) for r in objects], result["scope_relations"]
+    )
+    updates = {r["object_id"]: r for r in updated}
+    result["objects"] = [
+        updates[r["object_id"]] if r["object_id"] in changed else r for r in objects
+    ]
+    write_json(args.output / "catalog.json", result)
+    report = dict(
+        schema="farm.scope-assembly-run.v1",
+        mode="preserve_memberships",
+        source_catalog=describe_file(args.catalog),
+        family_review=describe_file(args.families),
+        source_bank=descriptor,
+        source_native_input=native["input"],
+        assembly_code=describe_file(Path(__file__)),
+        families=families,
+        family_selection=selection_audit,
+        bank=describe_file(bank_path),
+        catalog=describe_file(args.output / "catalog.json"),
+        source_gaussian_count=catalog["source_gaussian_count"],
+        before_objects=len(catalog["objects"]),
+        after_objects=len(objects),
+        owned_gaussians_before=len(original["indices"]),
+        owned_gaussians_after=len(merged["indices"]),
+        source_memberships_preserved_exactly=True,
+        confidence_preserved_exactly=True,
+        timestamp_support_preserved_exactly=True,
+        native_evidence_remeasured=False,
+        connected_growth_rerun=False,
+        unrelated_records_unchanged=True,
+        total_seconds=time.monotonic() - started,
+        closed_test_opened=False,
+        release_eligible=False,
+    )
+    write_json(args.output / "manifest.json", report)
+    print(
+        json.dumps(
+            dict(
+                families=families,
+                mode="preserve_memberships",
+                before=report["before_objects"],
+                after=report["after_objects"],
+                seconds=report["total_seconds"],
+            )
+        ),
+        flush=True,
+    )
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("catalog", "families", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument(
+        "--preserve-memberships",
+        action="store_true",
+        help="Correct reviewed identity only; preserve every original owned Gaussian and confidence",
+    )
     parser.add_argument("--evidence-cache", type=Path,
                         help="manifest from a prior source/config-bound assembly run")
     parser.add_argument("--identity-review", type=Path,
@@ -595,6 +791,16 @@ def main(argv=None):
     parser.add_argument("--missing-member-negative-exemption", action="store_true",
                         help="Experiment: retain background except points supported only by absent family members")
     args = parser.parse_args(argv)
+    if args.preserve_memberships and (
+        args.identity_review
+        or args.evidence_cache
+        or args.remeasure_whole_object
+        or args.incomplete_family_views_unknown
+        or args.missing_member_negative_exemption
+    ):
+        raise ValueError(
+            "membership-preserving assembly cannot combine legacy identity review, remeasure, grow, or reuse evidence pooling"
+        )
     if args.missing_member_negative_exemption and (not args.remeasure_whole_object or args.incomplete_family_views_unknown):
         raise ValueError("local negative policy requires remeasurement without whole-view suppression")
     if args.incomplete_family_views_unknown and not args.remeasure_whole_object:
@@ -618,6 +824,10 @@ def main(argv=None):
     if catalog.get("schema") != "farm.quality-scene-catalog.v1":
         raise ValueError("unassembled native scene catalog required")
     review = json.loads(args.families.read_text())
+    if review.get("review_protocol") == "farm.cross-view-scope-review.v1":
+        from farm_runtime.quality.crossview_scope import validate_review
+
+        validate_review(review)
     if review.get("closed_test_opened") is not False:
         raise ValueError("development-only family review required")
     if review["source_catalog"]["sha256"] != describe_file(args.catalog)["sha256"]:
@@ -629,6 +839,7 @@ def main(argv=None):
     from farm_runtime.quality.contributor_recovery import recover_contributor_candidates
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
     from farm_runtime.native_object_geometry import fit_native_obb
+
     run, split, inputs = load_prepared(checked_file(native["input"]))
     config, _ = lift.load_config(checked_file(native["config"]))
     objects = {o.object_id: o for o in run.objects}
@@ -638,6 +849,10 @@ def main(argv=None):
             args.families, args.identity_review, objects)
     families, selection_audit = select_families(review, objects)
     finish_stage("prepare_inputs", objects=len(objects), families=len(families))
+    if args.preserve_memberships:
+        return preserve_catalog_memberships(
+            args, catalog, review, run, native, families, selection_audit
+        )
     source_ply = checked_file(catalog["source_ply"])
     gs = lift.load_gaussians(open_graphdeco_ply(source_ply), run.meters_per_scene_unit)
     finish_stage("load_gaussians", gaussian_count=gs.count)

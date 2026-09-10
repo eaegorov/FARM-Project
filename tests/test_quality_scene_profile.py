@@ -912,3 +912,22 @@ def test_profile_cli_accepts_whole_objects_opt_in(tmp_path, monkeypatch):
     assert scene_profile.main(command + ["--whole-objects", "--output", str(tmp_path / "with.json")]) == 0
     assert scene_profile.main(command + ["--output", str(tmp_path / "without.json")]) == 0
     assert received == [True, False]
+
+
+def test_crossview_identity_profile_preserves_memberships(tmp_path):
+    args = SimpleNamespace(initial_views=12,adaptive_views=8,vocabulary_views=8,
+                           native_groups=128,semantic_groups=64,alternatives=16,
+                           world_up=[0,-1,0],runtimes=None,rgbd=tmp_path/'rgbd',ply=tmp_path/'scene.ply',
+                           vlm_model=tmp_path/'vlm',sam_model=tmp_path/'sam',project_root=tmp_path,
+                           scene_id='new_scene',output_root=tmp_path/'output',crossview_identities=True)
+    result=compile_plan(args)
+    path=write(tmp_path/'plan.json',result)
+    resolved=plan_to_public_dict(load_plan(path),tmp_path/'run')
+    stages={s['id']:s for s in resolved['stages']}
+    assert 'crossview-scopes' in stages['scope_families']['command']
+    assert '--preserve-memberships' in stages['object_assembly']['command']
+    assert '--remeasure-whole-object' not in stages['object_assembly']['command']
+    assert result['quality_profile']['whole_objects']['preserve_memberships']
+    assert result['artifacts']['catalog'].endswith('/object_assembly/catalog.json')
+    args.whole_objects=True
+    with pytest.raises(ValueError,match='one scope mode'):compile_plan(args)

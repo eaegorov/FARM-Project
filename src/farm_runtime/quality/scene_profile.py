@@ -871,6 +871,9 @@ def compile_plan(args):
     whole_objects = getattr(args, "whole_objects", False)
     if type(whole_objects) is not bool:
         raise ValueError("whole_objects must be boolean")
+    crossview_identities = getattr(args, "crossview_identities", False)
+    if type(crossview_identities) is not bool or (crossview_identities and whole_objects):
+        raise ValueError("choose one scope mode: whole_objects or crossview_identities")
     complementary_root = getattr(args, "complementary_model_root", None)
     complementary_vocabulary = getattr(args, "complementary_vocabulary", None)
     partial_view = getattr(args, "partial_view_association", False)
@@ -1563,13 +1566,13 @@ def compile_plan(args):
         catalog=f"{q}/catalog/catalog.json",
         native_masks=f"{q}/catalog/object_masks.npz",
     )
-    if whole_objects:
+    if whole_objects or crossview_identities:
         source_catalog = artifacts["catalog"]
         source_masks = artifacts["native_masks"]
         families = f"{q}/scope_families/manifest.json"
         add(
             "scope_families",
-            "scope-families",
+            "crossview-scopes" if crossview_identities else "scope-families",
             [
                 "--catalog", source_catalog,
                 "--model", args.vlm_model,
@@ -1584,6 +1587,7 @@ def compile_plan(args):
             [
                 "--catalog", source_catalog,
                 "--families", families,
+                *(["--preserve-memberships"] if crossview_identities else []),
                 "--output", f"{q}/object_assembly",
             ],
             f"{q}/object_assembly/catalog.json",
@@ -1651,16 +1655,20 @@ def compile_plan(args):
                 else None
             ),
             scope_resolution=(
+                "opt-in cross-view identity review; original Gaussian membership and support preserved"
+                if crossview_identities else
                 "opt-in reviewed whole-object families; separate objects and unclear relations remain separate"
                 if whole_objects
                 else "preserve nested alternatives; no automatic physical merging"
             ),
             whole_objects=dict(
-                enabled=whole_objects,
+                enabled=whole_objects or crossview_identities,
                 parent_budget=24 if whole_objects else 0,
+                crossview_pair_budget=8 if crossview_identities else 0,
+                preserve_memberships=crossview_identities,
                 catalog_schema=(
                     "farm.quality-object-assembly.v1"
-                    if whole_objects
+                    if whole_objects or crossview_identities
                     else "farm.quality-scene-catalog.v1"
                 ),
                 physical_completeness_claimed=False,
@@ -1745,6 +1753,11 @@ def main(argv=None):
         "--whole-objects",
         action="store_true",
         help="Opt in to automatic whole/part family review and a separate object assembly catalog",
+    )
+    q.add_argument(
+        "--crossview-identities",
+        action="store_true",
+        help="Review whole/incomplete scopes across registered views; preserve all original Gaussian memberships",
     )
     q.add_argument(
         "--partial-view-association",
