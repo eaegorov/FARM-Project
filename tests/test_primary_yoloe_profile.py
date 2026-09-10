@@ -257,6 +257,33 @@ def test_compiled_yoloe_pipeline_has_no_global_sam_and_isolates_new_runtime(tmp_
     assert len(confirmed["pipeline"]["stages"]) == len(plan["pipeline"]["stages"])
     args.target_timestamps = None
 
+    args.camera_policy = "progressive"
+    args.retained_primary_plan = tmp_path / "earlier_primary.json"
+    args.retained_adaptive_plan = tmp_path / "earlier_adaptive.json"
+    progressive = compile_plan(args)
+    progressive_stages = {s["id"]: s for s in progressive["pipeline"]["stages"]}
+    initial = progressive_stages["initial_segmentation"]
+    assert "--camera-policy" in initial["command"]
+    assert "progressive" in initial["command"]
+    assert str(args.retained_primary_plan) in initial["fingerprint_inputs"]
+    assert "--allow-sibling-views" in progressive_stages["coverage"]["command"]
+    assert (
+        str(args.retained_adaptive_plan)
+        in progressive_stages["coverage"]["fingerprint_inputs"]
+    )
+    assert str(args.retained_adaptive_plan) in progressive_stages["coverage"]["command"]
+    assert (
+        "--retained-plan" not in progressive_stages["adaptive_segmentation"]["command"]
+    )
+    assert (
+        progressive["quality_profile"]["budgets"] == plan["quality_profile"]["budgets"]
+    )
+    args.camera_policy = "legacy"
+    with pytest.raises(ValueError, match="retained plans"):
+        compile_plan(args)
+    args.retained_primary_plan = None
+    args.retained_adaptive_plan = None
+
     assert "--explore-uncovered" in stages["coverage"]["command"]
     for name in ["initial_geometry", "geometry"]:
         assert "--depth-consistent-association" in stages[name]["command"]

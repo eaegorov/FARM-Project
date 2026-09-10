@@ -876,6 +876,17 @@ def compile_plan(args):
     partial_view = getattr(args, "partial_view_association", False)
     depth_consistent = getattr(args, "depth_consistent_association", False)
     detector = getattr(args, "detector", "sam3")
+    camera_policy = getattr(args, "camera_policy", "legacy")
+    retained_primary = getattr(args, "retained_primary_plan", None)
+    retained_adaptive = getattr(args, "retained_adaptive_plan", None)
+    if camera_policy not in {"legacy", "progressive"}:
+        raise ValueError("unknown camera policy")
+    if camera_policy == "progressive" and detector != "yoloe":
+        raise ValueError(
+            "progressive camera selection currently requires the YOLOE profile"
+        )
+    if (retained_primary or retained_adaptive) and camera_policy != "progressive":
+        raise ValueError("retained plans require progressive camera selection")
     model_root = getattr(args, "yoloe_model_root", None)
     checkpoint = getattr(args, "yoloe_checkpoint", None)
     vocabulary = getattr(args, "yoloe_vocabulary", None)
@@ -1096,6 +1107,16 @@ def compile_plan(args):
             "yoloe-discovery",
             [
                 "--primary-profile",
+                *(
+                    ["--camera-policy", camera_policy]
+                    if name == "initial_segmentation"
+                    else []
+                ),
+                *(
+                    ["--retained-plan", retained_primary]
+                    if name == "initial_segmentation" and retained_primary
+                    else []
+                ),
                 "--plan",
                 plan,
                 "--views",
@@ -1112,7 +1133,17 @@ def compile_plan(args):
                 f"{q}/{name}",
             ],
             f"{q}/{name}/manifest.json",
-            [plan, f"{q}/vocabulary/vocabulary.txt", weights, *components],
+            [
+                plan,
+                f"{q}/vocabulary/vocabulary.txt",
+                weights,
+                *components,
+                *(
+                    [retained_primary]
+                    if name == "initial_segmentation" and retained_primary
+                    else []
+                ),
+            ],
             detector_runtime,
         )
 
@@ -1163,13 +1194,23 @@ def compile_plan(args):
             f"{q}/input/plan.json",
             "--views",
             args.adaptive_views,
-            *(["--explore-uncovered"] if getattr(args, "explore_uncovered", False) else []),
+            *(
+                ["--explore-uncovered"]
+                if getattr(args, "explore_uncovered", False)
+                else []
+            ),
             *(["--target-timestamps", target_timestamps] if target_timestamps else []),
+            *(["--allow-sibling-views"] if camera_policy == "progressive" else []),
+            *(["--retained-plan", retained_adaptive] if retained_adaptive else []),
             "--output",
             f"{q}/coverage",
         ],
         f"{q}/coverage/plan.json",
-        [f"{q}/initial_geometry/manifest.json", f"{q}/input/plan.json"],
+        [
+            f"{q}/initial_geometry/manifest.json",
+            f"{q}/input/plan.json",
+            *([retained_adaptive] if retained_adaptive else []),
+        ],
     )
     segment_primary(
         "adaptive_segmentation", f"{q}/coverage/plan.json", args.adaptive_views
@@ -1578,11 +1619,19 @@ def compile_plan(args):
                 association="geometry",
                 visual_features_used=False,
             ),
+            camera_policy=camera_policy,
+            retained_primary_plan=str(retained_primary) if retained_primary else None,
+            retained_adaptive_plan=(
+                str(retained_adaptive) if retained_adaptive else None
+            ),
             separate_scene_surfaces=separate_surfaces,
             depth_consistent_association=depth_consistent,
             explore_uncovered=getattr(args, "explore_uncovered", False),
-            **(dict(target_independent_timestamps=target_timestamps)
-               if target_timestamps else {}),
+            **(
+                dict(target_independent_timestamps=target_timestamps)
+                if target_timestamps
+                else {}
+            ),
             start="completed registered metric RGBD from existing FARM ingress",
             refinement=(
                 "bounded other-timestamp crop refinement"
@@ -1666,6 +1715,19 @@ def main(argv=None):
     q = command("plan", ["rgbd", "ply", "vlm-model", "project-root", "output-root"])
     q.add_argument("--sam-model", type=Path)
     q.add_argument("--detector", choices=("sam3", "yoloe"), default="sam3")
+    q.add_argument(
+        "--camera-policy", choices=("legacy", "progressive"), default="legacy"
+    )
+    q.add_argument(
+        "--retained-primary-plan",
+        type=Path,
+        help="Preserve compatible initial observations when increasing the view budget",
+    )
+    q.add_argument(
+        "--retained-adaptive-plan",
+        type=Path,
+        help="Preserve compatible additional observations from a previous run",
+    )
     q.add_argument("--include-scene-surfaces", action="store_false",
                    dest="separate_scene_surfaces",
                    help="Keep continuous building-surface candidates in object lifting")

@@ -599,23 +599,52 @@ def primary_profile(args):
     names = variants[0]["views"]
     if len(names) != len(set(names)):
         raise ValueError("unique source views required")
-    selected = (
-        [
-            names[i]
-            for i in np.unique(
-                np.linspace(0, len(names) - 1, min(args.views, len(names)))
-                .round()
-                .astype(int)
+    camera_policy = getattr(args, "camera_policy", "legacy")
+    retained_path = getattr(args, "retained_plan", None)
+    if camera_policy not in {"legacy", "progressive"}:
+        raise ValueError("unknown primary camera policy")
+    if retained_path and camera_policy != "progressive":
+        raise ValueError("retained observations require progressive camera selection")
+    if camera_policy == "progressive":
+        from farm_runtime.quality.discovery_coverage import progressive_views
+
+        if "frames" not in source:
+            raise ValueError(
+                "progressive camera selection requires registered frame metadata"
             )
-        ]
-        if names
-        else []
-    )
+        frame_index = json.loads(checked_file(source["frames"]).read_text())
+        frames = {f["source_image"]: f for f in frame_index["frames"]}
+        if not set(names) <= frames.keys():
+            raise ValueError("source views missing from registered frame metadata")
+        from farm_runtime.quality.discovery_coverage import retained_views
+
+        retained = (
+            retained_views(source, frames, retained_path) if retained_path else []
+        )
+        selected = progressive_views(
+            {n: frames[n] for n in names}, args.views, retained=retained
+        )
+    else:
+        selected = (
+            [
+                names[i]
+                for i in np.unique(
+                    np.linspace(0, len(names) - 1, min(args.views, len(names)))
+                    .round()
+                    .astype(int)
+                )
+            ]
+            if names
+            else []
+        )
     prompts = [s.strip() for s in args.vocabulary.read_text().splitlines() if s.strip()]
     if "person" not in prompts or len(prompts) != len(set(prompts)):
         raise ValueError("unique primary vocabulary must include person")
     plan = dict(
         schema="farm.primary-yoloe-source-plan.v1",
+        camera_policy=camera_policy,
+        registered_frames=source.get("frames"),
+        retained_plan=describe_file(retained_path) if retained_path else None,
         source_plan=describe_file(args.plan),
         sources={n: source["sources"][n] for n in selected},
         variants=[
@@ -757,6 +786,14 @@ def main(argv=None):
         help="Emit common pipeline proposals from bounded source views",
     )
     p.add_argument("--views", type=int, default=12)
+    p.add_argument(
+        "--camera-policy", choices=("legacy", "progressive"), default="legacy"
+    )
+    p.add_argument(
+        "--retained-plan",
+        type=Path,
+        help="Preserve the selected primary observations of an earlier compatible plan",
+    )
     p.add_argument("--packet", type=Path)
     p.add_argument("--colmap", type=Path)
     p.add_argument("--images", type=Path)

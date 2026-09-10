@@ -15,13 +15,65 @@ from farm_runtime.quality.surface_evidence import SurfaceInputs, rank_views
 from farm_runtime.quality_baseline import describe_file, write_json
 
 
+def retained_views(source, frames, previous_path):
+    """Read compatible prior observations without inferring object identity."""
+    previous = json.loads(previous_path.read_text())
+    if previous.get("test_opened") is not False:
+        raise ValueError("development-only retained plan required")
+    variants_before = [
+        v for v in previous["variants"] if v["name"] == "balanced_upright"
+    ]
+    if len(variants_before) != 1:
+        raise ValueError("one retained view sequence required")
+    retained = variants_before[0]["views"]
+    old_frames = previous.get("registered_frames")
+    if old_frames is None:
+        parent = json.loads(checked_file(previous["source_plan"]).read_text())
+        old_frames = parent["frames"]
+    old_frame_rows = json.loads(checked_file(old_frames).read_text())["frames"]
+    previous_frames = {f["source_image"]: f for f in old_frame_rows}
+    for name in retained:
+        if (
+            name not in frames
+            or name not in previous_frames
+            or previous_frames[name]["T_world_cam"] != frames[name]["T_world_cam"]
+        ):
+            raise ValueError("retained registered camera pose changed")
+        if any(
+            previous_frames[name].get(key) != frames[name].get(key)
+            for key in ("K", "depth_size")
+        ):
+            raise ValueError("retained registered camera calibration changed")
+        if name not in source["sources"] or name not in previous["sources"]:
+            raise ValueError("retained view missing from source pool")
+        before, after = previous["sources"][name], source["sources"][name]
+        for field in ("timestamp", "camera", "shape_hw", "camera_from_world_rotation"):
+            if before[field] != after[field]:
+                raise ValueError("retained camera/source identity changed")
+        if any(
+            before["source_image"][k] != after["source_image"][k]
+            for k in ("sha256", "bytes")
+        ):
+            raise ValueError("retained source pixels changed")
+    return retained
+
+
 def choose_views(
-    visibility, group_timestamps, frame_timestamps, budget, *, target_timestamps=None
+    visibility,
+    group_timestamps,
+    frame_timestamps,
+    budget,
+    *,
+    target_timestamps=None,
+    allow_sibling_views=False,
+    retained=(),
 ):
     """Maximize marginal best visible fraction, favoring weakly observed groups.
 
-    This schedules segmentation, not foreground votes. One frame per physical
-    timestamp may be selected, and a group's existing timestamp adds no evidence.
+    This schedules segmentation, not foreground votes. A group's existing
+    timestamp adds no confirmation. With sibling views enabled, different cameras
+    from one capture may cover different groups; each group still gets at most
+    one best visibility opportunity per physical timestamp.
     An optional target allows several independent confirmations of a weak group,
     maximizing the sum of its best required visibility fractions. These are
     predicted opportunities only; detections must still confirm the association.
@@ -34,6 +86,17 @@ def choose_views(
         raise ValueError("target timestamps must be an integer in 2..4 or None")
     if any(not timestamps for timestamps in group_timestamps.values()):
         raise ValueError("every group requires an observed timestamp")
+    retained = list(retained)
+    if (
+        len(retained) != len(set(retained))
+        or not set(retained) <= frame_timestamps.keys()
+    ):
+        raise ValueError("unique known retained frames required")
+    if len(retained) > budget:
+        raise ValueError("view budget cannot discard retained observations")
+    visibility = dict(visibility)
+    for name in retained:
+        visibility.setdefault(name, {})
     weights = {g: 1 / len(ts) for g, ts in group_timestamps.items()}
     candidates = {}
     for name, groups in visibility.items():
@@ -51,44 +114,62 @@ def choose_views(
     covered = dict.fromkeys(weights, 0.0)
     required = {g: max(1, target_timestamps - len(ts)) if target_timestamps else 1
                 for g, ts in group_timestamps.items()}
-    best = {g: [] for g in weights}
+    best = {g: {} for g in weights}
 
-    def marginal(gid, fraction):
-        floor = min(best[gid]) if len(best[gid]) == required[gid] else 0.0
-        return max(0.0, fraction - floor)
+    def marginal(gid, fraction, timestamp):
+        before = sorted(best[gid].values(), reverse=True)[: required[gid]]
+        after = dict(best[gid])
+        after[timestamp] = max(after.get(timestamp, 0.0), fraction)
+        return max(
+            0.0,
+            sum(sorted(after.values(), reverse=True)[: required[gid]]) - sum(before),
+        )
 
-    selected, used_timestamps = [], set()
-    for _ in range(budget):
+    selected, used_timestamps, selected_names = [], set(), set()
+    for step in range(budget):
         gains = {
-            name: sum(weights[g] * marginal(g, v) for g, v in groups.items())
+            name: sum(
+                weights[g] * marginal(g, v, frame_timestamps[name])
+                for g, v in groups.items()
+            )
             for name, groups in candidates.items()
-            if frame_timestamps[name] not in used_timestamps
+            if name not in selected_names
+            and (allow_sibling_views or frame_timestamps[name] not in used_timestamps)
         }
-        if not gains or max(gains.values()) <= 0:
-            break
-        name = max(gains, key=lambda n: (gains[n], n))
+        if step < len(retained):
+            name = retained[step]
+        else:
+            if not gains or max(gains.values()) <= 0:
+                break
+            name = max(gains, key=lambda n: (gains[n], n))
         groups = candidates[name]
         timestamp = frame_timestamps[name]
         selected.append(
             dict(
                 name=name,
                 timestamp=timestamp,
-                marginal_score=gains[name],
+                marginal_score=gains.get(name, 0.0),
+                **(
+                    dict(selection_reason="retained_prior_observation")
+                    if step < len(retained)
+                    else {}
+                ),
                 visible_groups=len(groups),
                 improved_group_ids=sorted(
-                    g for g, v in groups.items() if marginal(g, v) > 0
+                    g for g, v in groups.items() if marginal(g, v, timestamp) > 0
                 ),
                 visibility=groups,
             )
         )
         used_timestamps.add(timestamp)
+        selected_names.add(name)
         for gid, value in groups.items():
             covered[gid] = max(covered[gid], value)
-            best[gid] = sorted(best[gid] + [value], reverse=True)[:required[gid]]
+            best[gid][timestamp] = max(best[gid].get(timestamp, 0.0), value)
     return selected, covered
 
 
-def explore_views(frames, observed, targeted, budget):
+def explore_views(frames, observed, targeted, budget, *, allow_sibling_views=False):
     """Use unspent segmentation budget for new camera directions/positions.
 
     This supplies no visibility or foreground evidence. A new direction at an
@@ -124,7 +205,9 @@ def explore_views(frames, observed, targeted, budget):
     while len(targeted) + len(extra) < budget:
         scores = {}
         for name, frame in frames.items():
-            if name in reference or str(frame["frame_id"]) in used_timestamps:
+            if name in reference or (
+                not allow_sibling_views and str(frame["frame_id"]) in used_timestamps
+            ):
                 continue
             scores[name] = min(
                 np.linalg.norm(poses[name][:3, 3] - poses[other][:3, 3]) / scale
@@ -153,12 +236,50 @@ def explore_views(frames, observed, targeted, budget):
     return extra
 
 
+def progressive_views(frames, budget, *, retained=()):
+    """Extend a deterministic camera prefix, retaining explicitly supplied views.
+
+    Pose diversity chooses observations, never object identity or confidence.
+    Unlike uniform resampling, requesting more views does not replace the prefix.
+    Colocated repeated captures fill remaining slots in source order only after
+    all distinct camera positions/directions have been covered.
+    """
+    if type(budget) is not int or not 1 <= budget <= 24:
+        raise ValueError("view budget must be an integer from 1 to 24")
+    retained = list(retained)
+    if len(retained) != len(set(retained)) or not set(retained) <= frames.keys():
+        raise ValueError("unique retained views from the current source pool required")
+    if len(retained) > budget:
+        raise ValueError("view budget cannot discard retained observations")
+    selected = retained or list(frames)[:1]
+    if not selected or len(selected) == budget:
+        return selected
+    remaining = {n: f for n, f in frames.items() if n not in selected}
+    observed = {n: frames[n] for n in selected}
+    extra = explore_views(
+        remaining, observed, [], budget - len(selected), allow_sibling_views=True
+    )
+    selected += [r["name"] for r in extra]
+    selected += [n for n in frames if n not in selected][: budget - len(selected)]
+    return selected
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("geometry", "plan", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--views", type=int, default=8)
     parser.add_argument("--explore-uncovered", action="store_true")
+    parser.add_argument(
+        "--retained-plan",
+        type=Path,
+        help="Preserve compatible previous adaptive observations",
+    )
+    parser.add_argument(
+        "--allow-sibling-views",
+        action="store_true",
+        help="Select useful cameras per capture without duplicating per-object confirmations",
+    )
     parser.add_argument("--target-timestamps", type=int, choices=(2, 3, 4),
                         help="Schedule independent confirmation opportunities within the same view budget")
     args = parser.parse_args(argv)
@@ -170,6 +291,12 @@ def main(argv=None):
         raise ValueError("development-only source plan required")
     inputs = SurfaceInputs(args.geometry)
     old_names = {f["source"] for f in inputs.geometry["frames"]}
+    previous_names = (
+        retained_views(plan, inputs.frames, args.retained_plan)
+        if args.retained_plan
+        else []
+    )
+    retained = [name for name in previous_names if name not in old_names]
     observed_frames = {n: f for n, f in inputs.frames.items() if n in old_names}
     # Preserve the original preparation as the camera/timestamp authority.
     inputs.frames = {
@@ -216,10 +343,18 @@ def main(argv=None):
         {name: str(frame["frame_id"]) for name, frame in inputs.frames.items()},
         args.views,
         target_timestamps=args.target_timestamps,
+        allow_sibling_views=args.allow_sibling_views,
+        retained=retained,
     )
     targeted_count = len(selected)
     if args.explore_uncovered:
-        selected += explore_views(inputs.frames, observed_frames, selected, args.views)
+        selected += explore_views(
+            inputs.frames,
+            observed_frames,
+            selected,
+            args.views,
+            allow_sibling_views=args.allow_sibling_views,
+        )
     names = [row["name"] for row in selected]
     adaptive = dict(plan)
     adaptive.update(
@@ -242,6 +377,13 @@ def main(argv=None):
             source_geometry=describe_file(args.geometry),
             source_plan=describe_file(args.plan),
             adaptive_plan=describe_file(args.output / "plan.json"),
+            retained_plan=(
+                describe_file(args.retained_plan) if args.retained_plan else None
+            ),
+            retained_observations_already_in_initial=[
+                n for n in previous_names if n in old_names
+            ],
+            retained_adaptive_observations=retained,
             group_candidates=rows,
             selected=selected,
             targeted_views=targeted_count,
@@ -254,16 +396,23 @@ def main(argv=None):
             policy=dict(
                 maximum_new_views=args.views,
                 explore_uncovered=args.explore_uncovered,
+                allow_sibling_views=args.allow_sibling_views,
+                confirmation_unit="best opportunity per object and physical timestamp",
                 exploration_supplies_object_evidence=False,
                 group_weight="1 / original independent timestamps",
                 coverage_objective=(
                     "sum of best required independent visibility fractions per group"
-                    if args.target_timestamps else
-                    "sum of marginal best visible fraction per group"
+                    if args.target_timestamps
+                    else "sum of marginal best visible fraction per group"
                 ),
-                **(dict(target_independent_timestamps=args.target_timestamps,
-                        predicted_visibility_is_confirmation=False)
-                   if args.target_timestamps else {}),
+                **(
+                    dict(
+                        target_independent_timestamps=args.target_timestamps,
+                        predicted_visibility_is_confirmation=False,
+                    )
+                    if args.target_timestamps
+                    else {}
+                ),
                 candidate_gates="Existing rank_views: >=20 points and >=0.25 visible fraction",
                 transient_handling="New images require person segmentation before supplying evidence.",
             ),
