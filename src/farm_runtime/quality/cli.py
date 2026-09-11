@@ -30,6 +30,8 @@ ACTIONS = {
     "camera-completion": "camera_completion",
     "registered-frames": "registered_frames",
     "native-observations": "native_observations",
+    "native-evidence": "native_evidence",
+    "native-association": "native_association",
     "native-review": "native_review",
     "native-evaluation": "native_evaluation",
     "native-refinement": "native_refinement",

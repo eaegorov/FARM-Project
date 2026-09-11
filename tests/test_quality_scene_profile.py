@@ -931,3 +931,26 @@ def test_crossview_identity_profile_preserves_memberships(tmp_path):
     assert result['artifacts']['catalog'].endswith('/object_assembly/catalog.json')
     args.whole_objects=True
     with pytest.raises(ValueError,match='one scope mode'):compile_plan(args)
+
+
+def test_native_consensus_rebinds_native_and_appearance_to_same_geometry(tmp_path):
+    args=SimpleNamespace(initial_views=12,adaptive_views=8,vocabulary_views=8,
+        native_groups=128,semantic_groups=64,alternatives=16,world_up=[0,-1,0],
+        runtimes=None,rgbd=tmp_path/'rgbd',ply=tmp_path/'scene.ply',
+        vlm_model=tmp_path/'vlm',sam_model=tmp_path/'sam',project_root=tmp_path,
+        scene_id='arbitrary_scene',output_root=tmp_path/'output')
+    baseline=compile_plan(args)
+    assert not {'native_evidence','native_association'} & {s['id'] for s in baseline['pipeline']['stages']}
+    args.native_view_consensus=True
+    plan=compile_plan(args);stages={s['id']:s for s in plan['pipeline']['stages']}
+    assert len(stages)==len(baseline['pipeline']['stages'])+2
+    assert stages['native']['needs']==['native_association']
+    assert stages['native_association']['needs']==['native_evidence']
+    for name in ('native','appearance'):
+        cmd=stages[name]['command']
+        assert cmd[cmd.index('--geometry')+1]=='${run_dir}/quality/native_association/manifest.json'
+        assert '${run_dir}/quality/native_association/manifest.json' in stages[name]['fingerprint_inputs']
+    args.recovery_groups=1
+    with pytest.raises(ValueError,match='namespace'):compile_plan(args)
+    args.recovery_groups=0;args.native_view_consensus='true'
+    with pytest.raises(ValueError,match='boolean'):compile_plan(args)

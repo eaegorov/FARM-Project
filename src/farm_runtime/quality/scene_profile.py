@@ -936,6 +936,11 @@ def compile_plan(args):
     if type(coverage_budget) is not int or not 0 <= coverage_budget <= 16:
         raise ValueError("coverage group budget must be in 0..16")
     total_recovery = recovery_budget + coverage_budget
+    native_consensus = getattr(args, "native_view_consensus", False)
+    if type(native_consensus) is not bool:
+        raise ValueError("native view consensus must be boolean")
+    if native_consensus and total_recovery:
+        raise ValueError("native view consensus cannot remap an existing recovery-group namespace")
     if total_recovery > 16:
         raise ValueError("combined recovery/coverage group budget must be at most16")
     recovery_views = min(24, 12 + 2 * coverage_budget)
@@ -1412,13 +1417,31 @@ def compile_plan(args):
             [tracker],
             completed=True,
         )
+    effective_geometry = f"{q}/geometry/manifest.json"
+    if native_consensus:
+        anchors = f"{q}/native_evidence/manifest.json"
+        add(
+            "native_evidence", "native-evidence",
+            ["--geometry", effective_geometry, "--ply", args.ply,
+             "--config", f"{root}/configs/quality/native_rendered_v1.json",
+             *up_args, "--output", f"{q}/native_evidence"],
+            anchors, [effective_geometry, args.ply], "geometry",
+        )
+        add(
+            "native_association", "native-association",
+            ["--geometry", effective_geometry, "--anchors", anchors,
+             "--output", f"{q}/native_association"],
+            f"{q}/native_association/manifest.json",
+            [effective_geometry, anchors], "geometry",
+        )
+        effective_geometry = f"{q}/native_association/manifest.json"
     add(
         "native",
         "scene-profile",
         [
             "native",
             "--geometry",
-            f"{q}/geometry/manifest.json",
+            effective_geometry,
             *(
                 ["--recovery-validation", recovery_validation]
                 if recovery_validation
@@ -1439,7 +1462,7 @@ def compile_plan(args):
         ],
         f"{q}/native/manifest.json",
         [
-            f"{q}/geometry/manifest.json",
+            effective_geometry,
             args.ply,
             *([recovery_validation] if recovery_validation else []),
         ],
@@ -1550,7 +1573,7 @@ def compile_plan(args):
             "--native",
             final_native,
             "--geometry",
-            f"{q}/geometry/manifest.json",
+            effective_geometry,
             "--model",
             args.vlm_model,
             "--groups",
@@ -1559,7 +1582,7 @@ def compile_plan(args):
             f"{q}/semantics",
         ],
         f"{q}/semantics/manifest.json",
-        [f"{q}/geometry/manifest.json", final_native],
+        [effective_geometry, final_native],
     )
     add(
         "catalog",
@@ -1710,7 +1733,7 @@ def compile_plan(args):
                 backend=detector,
                 checkpoint=str(checkpoint) if checkpoint else None,
                 labels_are_hypotheses=True,
-                association="geometry",
+                association=("geometry_and_native_view_consensus" if native_consensus else "geometry"),
                 visual_features_used=False,
             ),
             label_refinement=label_refinement,
@@ -1838,6 +1861,8 @@ def main(argv=None):
     q.add_argument("--yoloe-vocabulary", type=Path)
     q.add_argument("--detector-confidence", type=float, default=0.4)
     q.add_argument("--depth-consistent-association", action="store_true")
+    q.add_argument("--native-view-consensus", action="store_true",
+                   help="Experimentally confirm observation identity through original Gaussian contributors in other views")
     q.add_argument("--explore-uncovered", action="store_true", help="Use spare adaptive budget for unseen camera directions and positions")
     q.add_argument("--target-timestamps", type=int, choices=(2, 3, 4),
                    help="Seek independent object confirmations within the adaptive view budget")
