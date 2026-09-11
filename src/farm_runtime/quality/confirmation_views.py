@@ -666,6 +666,7 @@ def register(args):
             str(output / "extension"),
             "--view-budget",
             str(len(selected)),
+            "--reuse-registered",
         ]
     )
     write(

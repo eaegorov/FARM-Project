@@ -28,7 +28,9 @@ def trusted_names(index):
     }
 
 
-def merge_indices(original, additional, original_root, additional_root, names):
+def merge_indices(
+    original, additional, original_root, additional_root, names, *, allow_empty=False
+):
     """Preserve original poses/clocks; extend capture groups without collisions."""
     for key in ("depth_units", "pose_translation_units"):
         if original.get(key) != "metres" or additional.get(key) != "metres":
@@ -48,7 +50,7 @@ def merge_indices(original, additional, original_root, additional_root, names):
         raise ValueError("unique registered source names required")
     names = list(names)
     if (
-        not names
+        (not names and not allow_empty)
         or len(set(names)) != len(names)
         or not set(names) <= extra.keys() - old.keys()
     ):
@@ -91,7 +93,9 @@ def merge_indices(original, additional, original_root, additional_root, names):
     merged["frames"] = normalize_capture_timestamps(
         [relocated(r, original_root) for r in original["frames"]]
     )
-    capture_keys = {str(r["frame_id"]): r["physical_timestamp"] for r in merged["frames"]}
+    capture_keys = {
+        str(r["frame_id"]): r["physical_timestamp"] for r in merged["frames"]
+    }
     for name in sorted(names):
         row = relocated(extra[name], additional_root)
         row["timestamp_ns"] = timestamps[str(row["frame_id"])]
@@ -199,6 +203,11 @@ def main(argv=None):
     for name in ("geometry", "preparation", "plan", "split-packet", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--view-budget", type=int, default=16)
+    parser.add_argument(
+        "--reuse-registered",
+        action="store_true",
+        help="Allow selected views already present in the original registered pool; verify identical cameras and depth.",
+    )
     args = parser.parse_args(argv)
     if args.output.exists() or not 1 <= args.view_budget <= 24:
         raise ValueError("new output and registered view budget 1..24 required")
@@ -237,16 +246,21 @@ def main(argv=None):
         for t, split in packet["split_by_timestamp"].items()
         if split in ("train", "dev")
     }
+    allowed -= set(map(str, packet.get("excluded_timestamps", [])))
     old_names = {r["source_image"] for r in original["frames"]}
     names = [
         r["source_image"]
         for r in additional["frames"]
         if r["source_image"] in plan["sources"] and r["source_image"] not in old_names
     ]
-    if not 1 <= len(names) <= args.view_budget:
-        raise ValueError("registered extension exceeds view budget or is empty")
+    selected = list(plan["sources"]) if args.reuse_registered else names
+    available = {r["source_image"] for r in additional["frames"]}
+    if not 1 <= len(selected) <= args.view_budget or not set(selected) <= available:
+        raise ValueError(
+            "registered extension exceeds view budget, is empty or lacks selected views"
+        )
     for row in additional["frames"]:
-        if row["source_image"] in names:
+        if row["source_image"] in selected:
             source = plan["sources"][row["source_image"]]
             if str(row["frame_id"]) not in allowed or source["timestamp"] != str(
                 row["frame_id"]
@@ -254,7 +268,12 @@ def main(argv=None):
                 raise ValueError("new registered view outside development allowlist")
             checked_file(source["source_image"])
     merged, anchors = merge_indices(
-        original, additional, original_path.parent, additional_path.parent, names
+        original,
+        additional,
+        original_path.parent,
+        additional_path.parent,
+        names,
+        allow_empty=args.reuse_registered,
     )
     old_rows = {r["source_image"]: r for r in original["frames"]}
     new_rows = {r["source_image"]: r for r in additional["frames"]}
@@ -283,6 +302,7 @@ def main(argv=None):
             source_packet=describe_file(args.split_packet),
             merged_frames=describe_file(args.output / "frames.json"),
             new_names=sorted(names),
+            reused_names=sorted(set(selected) & old_names),
             anchor_names=anchors,
             anchor_camera_and_depth_exact=True,
             new_depths=[
