@@ -749,7 +749,7 @@ def match(args):
         masks = read_masks(obs, Path(obs["mask_artifact"]["path"]).parent.parent)
         if not any(q["prompt"] == "person" for q in obs["queries"]):
             raise ValueError("person query required")
-        frame = dict(inputs.frame(name))
+        frame = dict(inputs.frame(name, grid_shape_hw=obs["grid_shape_hw"]))
         people = [m for m, d in zip(masks, obs["detections"]) if d["label"] == "person"]
         if people:
             frame["excluded"] = frame["excluded"] | binary_dilation(

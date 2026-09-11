@@ -154,7 +154,7 @@ def main(argv=None):
             raise ValueError(
                 "registered source identity and explicit person query required"
             )
-        frame = dict(inputs.frame(name))
+        frame = dict(inputs.frame(name, grid_shape_hw=obs["grid_shape_hw"]))
         if tuple(obs["grid_shape_hw"]) != frame["depth"].shape:
             raise ValueError("registered observation grid mismatch")
         masks = read_masks(obs, args.proposals.parent)

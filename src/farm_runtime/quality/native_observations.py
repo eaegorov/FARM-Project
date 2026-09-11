@@ -441,7 +441,7 @@ def _prepare_native(
             raise ValueError(
                 "proposal metadata conflicts with registered sensor/family"
             )
-        f = inputs.frame(name)
+        f = inputs.frame(name, grid_shape_hw=source["grid_shape_hw"])
         if name not in inputs.trusted or str(row["frame_id"]) != source["timestamp"]:
             raise ValueError("untrusted registration or timestamp mismatch")
         checked_file(source["source_image"])

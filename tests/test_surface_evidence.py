@@ -203,6 +203,7 @@ def test_existing_surface_depth_cannot_change_after_sampling(tmp_path):
     np.save(path, np.full((20, 20), 3.0, np.float32))
     inputs = SurfaceInputs.__new__(SurfaceInputs)
     inputs._frames = {}
+    inputs.observations = {}
     inputs.frames = {"source": dict(depth_path="depth.npy")}
     inputs.frames_path = tmp_path / "frames.json"
     inputs.recorded_depths = {"source": descriptor}
@@ -361,3 +362,77 @@ def test_completion_preference_cannot_accept_an_underresolved_target_surface():
         completion_preference=dict(fallback_detection=0, candidate_indices=[0]),
     )
     assert selected is None and rows[0]["eligible"] is False
+
+
+def test_surface_inputs_follow_observation_grid_and_cache_each_grid(tmp_path):
+    from PIL import Image
+    from farm_runtime.quality.surface_evidence import SurfaceInputs
+    from farm_runtime.quality_baseline import describe_file
+    import pytest
+
+    depth = np.arange(584 * 896, dtype=np.float32).reshape(584, 896) / 1000 + 1
+    path = tmp_path / "depth.npy"
+    np.save(path, depth)
+    inputs = SurfaceInputs.__new__(SurfaceInputs)
+    inputs._frames = {}
+    inputs.observations = {"source": {"grid_shape_hw": [421, 640]}}
+    inputs.frames = {
+        "source": dict(
+            depth_path="depth.npy",
+            K=[[700, 0, 448], [0, 700, 292], [0, 0, 1]],
+            T_world_cam=np.eye(4),
+        )
+    }
+    inputs.frames_path = tmp_path / "frames.json"
+    inputs.recorded_depths = {"source": describe_file(path)}
+    inputs.transients = {}
+    inputs.depth_artifacts = {}
+    frame = inputs.frame("source")
+    assert frame["depth"].shape == (421, 640)
+    expected = np.asarray(
+        Image.fromarray(depth).resize((640, 421), Image.Resampling.NEAREST)
+    )
+    np.testing.assert_array_equal(frame["depth"], expected)
+    np.testing.assert_allclose(
+        frame["K"], [[500, 0, 320], [0, 700 * 421 / 584, 210.5], [0, 0, 1]]
+    )
+    assert frame["excluded"].shape == frame["depth"].shape
+    assert inputs.frame("source", grid_shape_hw=[421, 640]) is frame
+    other = inputs.frame("source", grid_shape_hw=[210, 320])
+    assert other["depth"].shape == (210, 320)
+    assert inputs.frame("source") is frame
+    for invalid in [[0, 640], [421, -1], [421.0, 640], [True, 640], [421]]:
+        with pytest.raises(ValueError):
+            inputs.frame("source", grid_shape_hw=invalid)
+
+
+def test_surface_inputs_resample_person_exclusion_on_requested_grid(
+    tmp_path, monkeypatch
+):
+    from PIL import Image
+    from scipy.ndimage import binary_dilation
+    from farm_runtime.quality import surface_evidence as module
+
+    depth = tmp_path / "depth.npy"
+    np.save(depth, np.full((32, 48), 2.0, np.float32))
+    person = np.zeros((20, 30), bool)
+    person[8:12, 13:17] = True
+    inputs = module.SurfaceInputs.__new__(module.SurfaceInputs)
+    inputs._frames = {}
+    inputs.observations = {}
+    inputs.frames = {
+        "source": dict(depth_path="depth.npy", K=np.eye(3), T_world_cam=np.eye(4))
+    }
+    inputs.frames_path = tmp_path / "frames.json"
+    inputs.recorded_depths = {}
+    inputs.depth_artifacts = {}
+    inputs.transients = {"source": {}}
+    inputs.transients_path = tmp_path / "transients.json"
+    monkeypatch.setattr(module, "read_masks", lambda *_: [person])
+    f = inputs.frame("source", grid_shape_hw=[40, 60])
+    expected = binary_dilation(
+        np.asarray(Image.fromarray(person).resize((60, 40), Image.Resampling.NEAREST)),
+        iterations=2,
+    )
+    np.testing.assert_array_equal(f["excluded"], expected)
+    assert f["depth"].shape == f["excluded"].shape == (40, 60)

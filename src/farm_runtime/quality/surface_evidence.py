@@ -79,8 +79,23 @@ class SurfaceInputs:
         self._frames, self._masks = {}, {}
         self.depth_artifacts = {}
 
-    def frame(self, name):
-        if name not in self._frames:
+    def frame(self, name, *, grid_shape_hw=None):
+        """Sample depth and camera intrinsics on the actual observation grid.
+
+        RGB and prepared depth may have slightly different aspect ratios after
+        render-size rounding. Registered depth dimensions do not define the
+        detector grid. Geometry-only view ranking retains the nominal fallback.
+        """
+        if grid_shape_hw is None and name in self.observations:
+            grid_shape_hw = self.observations[name]["grid_shape_hw"]
+        if grid_shape_hw is not None:
+            if len(grid_shape_hw) != 2 or any(
+                type(v) is not int or v <= 0 for v in grid_shape_hw
+            ):
+                raise ValueError("positive integer observation height/width required")
+            grid_shape_hw = tuple(grid_shape_hw)
+        key = name, grid_shape_hw
+        if key not in self._frames:
             row = self.frames[name]
             path = self.frames_path.parent / row["depth_path"]
             if name in self.recorded_depths:
@@ -90,7 +105,7 @@ class SurfaceInputs:
             depth = np.load(path, allow_pickle=False)
             h, w = depth.shape
             scale = 640 / max(h, w)
-            H, W = round(h * scale), round(w * scale)
+            H, W = grid_shape_hw or (round(h * scale), round(w * scale))
             depth = np.asarray(
                 Image.fromarray(depth).resize((W, H), Image.Resampling.NEAREST)
             )
@@ -101,17 +116,22 @@ class SurfaceInputs:
             if name in self.transients:
                 masks = read_masks(self.transients[name], self.transients_path.parent)
                 if masks:
-                    excluded = binary_dilation(
-                        np.logical_or.reduce(masks), iterations=2
-                    )
-            self._frames[name] = dict(
+                    transient = np.logical_or.reduce(masks)
+                    if transient.shape != (H, W):
+                        transient = np.asarray(
+                            Image.fromarray(transient).resize(
+                                (W, H), Image.Resampling.NEAREST
+                            )
+                        )
+                    excluded = binary_dilation(transient, iterations=2)
+            self._frames[key] = dict(
                 depth=depth,
                 K=K,
                 T_world_cam=np.asarray(row["T_world_cam"], float),
                 excluded=excluded,
             )
             self.depth_artifacts[name] = describe_file(path)
-        return self._frames[name]
+        return self._frames[key]
 
     def mask(self, node):
         name = node["frame"]

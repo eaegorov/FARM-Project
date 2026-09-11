@@ -417,9 +417,7 @@ def main(argv=None):
         if not any(q["prompt"] == "person" for q in obs["queries"]):
             raise ValueError("explicit person exclusion query required")
         masks = read_masks(obs, args.proposals.parent)
-        if tuple(obs["grid_shape_hw"]) != inputs.frame(name)["depth"].shape:
-            raise ValueError("extra observation grid mismatch")
-        frame = dict(inputs.frame(name))
+        frame = dict(inputs.frame(name, grid_shape_hw=obs["grid_shape_hw"]))
         people = [m for m, d in zip(masks, obs["detections"]) if d["label"] == "person"]
         if people:
             frame["excluded"] = frame["excluded"] | binary_dilation(

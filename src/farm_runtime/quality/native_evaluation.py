@@ -114,7 +114,7 @@ def prepare_control(plan_path, proposals_path, output):
         row = inputs.frames[name]
         if str(row["frame_id"]) != str(obs["timestamp"]):
             raise ValueError("control source timestamp mismatch")
-        frame = dict(inputs.frame(name))
+        frame = dict(inputs.frame(name, grid_shape_hw=obs["grid_shape_hw"]))
         if tuple(obs["grid_shape_hw"]) != frame["depth"].shape:
             raise ValueError("control grid mismatch")
         if not any(q["prompt"] == "person" for q in obs["queries"]):
