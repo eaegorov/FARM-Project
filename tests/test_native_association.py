@@ -156,3 +156,102 @@ def test_inconsistent_inputs_fail_closed(corruption):
         g["groups"][0]["independent_timestamps"] = 8
     with pytest.raises(ValueError):
         associate(g, e, s, v, c, n)
+
+
+def test_locally_matching_but_globally_inconsistent_witness_cannot_merge():
+    g, e, s, v, c, n = case(8)
+    # Two broad masks contain both sources, but their own extent repeatedly
+    # disagrees with masks on other views. Local reciprocity alone accepts them.
+    s[0, 4:] = 20
+    s[2, 4:] = 20
+    for k in (1, 3):
+        s[k, :] = 40
+        s[k, k] = 100
+        s[k, 0] = 100
+    audit = []
+    groups, aliases, edges = associate(g, e, s, v, c, n, witness_audit=audit)
+    assert not edges and aliases[0] != aliases[1]
+    assert not audit[1]["reliable"] and not audit[3]["reliable"]
+    assert len(audit[1]["agreeing_timestamps"]) == 1
+    assert groups[aliases[0]]["members"] == [0, 1]
+
+
+def test_absent_detections_do_not_make_a_consistent_witness_unreliable():
+    g, e, s, v, c, n = case(9)
+    s[:, 4:] = 0
+    s[4:, :] = 0
+    np.fill_diagonal(s, 100)
+    audit = []
+    assert associate(g, e, s, v, c, n, witness_audit=audit)[2]
+    assert audit[1]["reliable"]
+    assert audit[1]["disagreeing_timestamps"] == []
+
+
+def test_scope_votes_count_capture_times_once_and_ignore_own_capture():
+    from farm_runtime.quality.native_association import (
+        ConsensusPolicy,
+        witness_scope_consistency,
+    )
+
+    g, e, s, v, c, n = case(8)
+    times = ["self", "same", "same", "same", "same", "bad1", "bad2", "self"]
+    for node, t in zip(g["nodes"], times):
+        node["timestamp"] = t
+    s[0, 5:7] = 40
+    reliable, audit = witness_scope_consistency(
+        g["nodes"], s, v, c, np.arange(8), times, ConsensusPolicy()
+    )
+    assert audit[0]["agreeing_timestamps"] == ["same"]
+    assert audit[0]["disagreeing_timestamps"] == ["bad1", "bad2"]
+    assert not reliable[0]
+
+
+def test_explicit_environment_is_not_positive_scope_confirmation():
+    g, e, s, v, c, n = case(6)
+    for k in range(1, 6):
+        g["nodes"][k]["labels"] = ["floor"]
+    audit = []
+    associate(g, e, s, v, c, n, witness_audit=audit)
+    assert audit[0]["agreeing_timestamps"] == []
+    assert not audit[0]["reliable"]
+
+
+def test_rejected_witness_keeps_its_observation_in_consensus_denominator(monkeypatch):
+    from farm_runtime.quality import native_association
+
+    g, e, s, v, c, n = case(6)
+    assert associate(g, e, s, v, c, n)[2]
+    # Three of the four other times remain positive. The fourth still counts
+    # as an observation, so 3/4 cannot pass the existing 80% consensus rule.
+    monkeypatch.setattr(
+        native_association,
+        "witness_scope_consistency",
+        lambda *args: (np.array([True, True, True, True, False, True]), []),
+    )
+    assert not associate(g, e, s, v, c, n)[2]
+
+
+def test_small_target_core_does_not_discard_sufficient_source_projection():
+    from farm_runtime.quality.native_association import (
+        ConsensusPolicy,
+        witness_scope_consistency,
+    )
+
+    g, e, s, v, c, n = case()
+    c[2] = 10
+    v[2, :] = 10
+    s[2, :] = 10
+    # Mask 2 has little stable eroded core, but explains all 100 visible
+    # Gaussian of source 0. It remains valid positive scope evidence.
+    reliable, audit = witness_scope_consistency(
+        g["nodes"],
+        s,
+        v,
+        c,
+        np.arange(4),
+        [x["timestamp"] for x in g["nodes"]],
+        ConsensusPolicy(),
+    )
+    assert reliable[0]
+    assert "t2" in audit[0]["agreeing_timestamps"]
+    assert not reliable[2]

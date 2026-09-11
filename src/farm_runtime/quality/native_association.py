@@ -47,8 +47,86 @@ class ConsensusPolicy:
                 raise ValueError("positive integer evidence budgets required")
 
 
+def witness_scope_consistency(
+    nodes, shared, visible, counts, nodefi, frame_times, policy
+):
+    """Require positive cross-view evidence before a mask may witness a new union.
+
+    Missing detections are unknown. A significant but incomplete match is a
+    disagreement about scope. A physical capture time contributes at most one
+    vote, and the mask's own capture time is never a confirmation. This gate
+    never deletes an observation or splits an existing object.
+    """
+    context = np.array(
+        [
+            bool(node["labels"])
+            and {label.strip().casefold() for label in node["labels"]} <= SURFACE_LABELS
+            for node in nodes
+        ]
+    )
+    usable = (counts >= policy.minimum_visible_gaussians) & ~context
+    known = (visible >= policy.minimum_visible_gaussians) & (
+        visible >= policy.minimum_visible_fraction * counts[:, None]
+    )
+    agrees = np.zeros_like(known)
+    detected = np.zeros_like(known)
+    for f in range(len(frame_times)):
+        # A target mask can explain enough of this source even if its own
+        # eroded core is small. Source evidence, not target core size, sets
+        # the minimum here (important for thin and distant objects).
+        targets = (nodefi == f) & ~context
+        if not targets.any():
+            continue
+        maximum = shared[:, targets].max(axis=1)
+        detected[:, f] = (
+            known[:, f]
+            & (maximum >= policy.minimum_visible_gaussians)
+            & (maximum >= policy.minimum_visible_fraction * visible[:, f])
+        )
+        agrees[:, f] = detected[:, f] & (
+            maximum >= policy.mask_agreement * visible[:, f]
+        )
+    times = sorted(set(frame_times))
+    columns = {
+        t: [f for f, value in enumerate(frame_times) if value == t] for t in times
+    }
+    reliable = np.zeros(len(nodes), dtype=bool)
+    audit = []
+    for i, node in enumerate(nodes):
+        positive, disagree = [], []
+        for t, cols in columns.items():
+            if t == node["timestamp"]:
+                continue
+            if agrees[i, cols].any():
+                positive.append(t)
+            elif detected[i, cols].any():
+                disagree.append(t)
+        reliable[i] = (
+            usable[i]
+            and len(positive) >= policy.minimum_other_timestamps
+            and len(positive) > len(disagree)
+        )
+        audit.append(
+            dict(
+                node=i,
+                agreeing_timestamps=positive,
+                disagreeing_timestamps=disagree,
+                reliable=bool(reliable[i]),
+            )
+        )
+    return reliable, audit
+
+
 def associate(
-    geometry, evidence, shared, visible, counts, frame_names, policy=ConsensusPolicy()
+    geometry,
+    evidence,
+    shared,
+    visible,
+    counts,
+    frame_names,
+    policy=ConsensusPolicy(),
+    *,
+    witness_audit=None,
 ):
     """Pure association; no catalog labels, annotations or final ownership used."""
     nodes, groups = geometry["nodes"], geometry["groups"]
@@ -117,9 +195,18 @@ def associate(
     contained = known[:, nodefi] & (
         shared >= policy.mask_agreement * visible[:, nodefi]
     )
-    reliable = (counts >= policy.minimum_visible_gaussians) & ~context_nodes
+    scope_reliable, scope_audit = witness_scope_consistency(
+        nodes, shared, visible, counts, nodefi, frame_times, policy
+    )
+    if witness_audit is not None:
+        witness_audit.extend(scope_audit)
+    observable = (counts >= policy.minimum_visible_gaussians) & ~context_nodes
+    reliable = observable & scope_reliable
+    # Rejecting a positive witness must not erase an observation from the
+    # denominator and thereby turn an unsupported pair into an accepted one.
     observed = np.stack(
-        [contained[:, (nodefi == f) & reliable].any(axis=1) for f in range(nf)], axis=1
+        [contained[:, (nodefi == f) & observable].any(axis=1) for f in range(nf)],
+        axis=1,
     )
     blocked = defaultdict(set)
     for i, j in evidence["cannot_link_pairs"]:
@@ -296,12 +383,21 @@ def run_cached(geometry_path, anchor_path, output, policy=ConsensusPolicy()):
         visible = arrays["visible_counts"][np.ix_(selected, columns)]
         counts = arrays["source_counts"][selected]
     evidence = read(checked_file(geometry["evidence_artifact"]))
+    witness_audit = []
     groups, aliases, edges = associate(
-        geometry, evidence, shared, visible, counts, names, policy
+        geometry,
+        evidence,
+        shared,
+        visible,
+        counts,
+        names,
+        policy,
+        witness_audit=witness_audit,
     )
     output.mkdir(parents=True)
     proof = dict(
-        protocol="farm.native-view-consensus.v2",
+        protocol="farm.native-view-consensus.v3",
+        witness_scope_audit=witness_audit,
         policy=asdict(policy),
         source_anchors=describe_file(anchor_path),
         source_projection=describe_file(projection_path),
