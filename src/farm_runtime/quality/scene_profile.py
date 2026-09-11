@@ -1719,6 +1719,19 @@ def compile_plan(args):
         artifacts.update(source_confirmation_catalog=source_catalog,
             surface_confirmation=f"{prefix}/confirmation/manifest.json",
             catalog=f"{prefix}/catalog/catalog.json", native_masks=f"{prefix}/catalog/object_masks.npz")
+    final_geometry = getattr(args, "final_geometry", False)
+    if type(final_geometry) is not bool:
+        raise ValueError("final_geometry must be boolean")
+    if final_geometry:
+        prefix = f"{q}/final_geometry"
+        source_catalog, source_masks = artifacts["catalog"], artifacts["native_masks"]
+        add("final_geometry", "final-geometry", ["--catalog", source_catalog,
+            *up_args, "--output", prefix], f"{prefix}/catalog.json",
+            [source_catalog, source_masks, args.ply], "geometry")
+        stages[-1]["outputs"].extend([
+            f"{prefix}/object_masks.npz", f"{prefix}/geometry_review.json"])
+        artifacts.update(source_final_geometry_catalog=source_catalog,
+                         catalog=f"{prefix}/catalog.json", native_masks=f"{prefix}/object_masks.npz")
     return dict(
         schema_version=1,
         project_root=str(args.project_root),
@@ -1737,6 +1750,7 @@ def compile_plan(args):
                 visual_features_used=False,
             ),
             label_refinement=label_refinement,
+            final_geometry=dict(enabled=final_geometry, membership_preserved=True),
             surface_confirmation=dict(enabled=confirm_surface,
                 views=confirmation_views if confirm_surface else 0,
                 settings=str(confirmation_settings) if confirmation_settings else None),
@@ -1866,6 +1880,8 @@ def main(argv=None):
     q.add_argument("--explore-uncovered", action="store_true", help="Use spare adaptive budget for unseen camera directions and positions")
     q.add_argument("--target-timestamps", type=int, choices=(2, 3, 4),
                    help="Seek independent object confirmations within the adaptive view budget")
+    q.add_argument("--final-geometry", action="store_true",
+                   help="Refit final observed box yaw after all membership decisions; preserve masks and labels")
     q.add_argument("--surface-confirmation", action="store_true",
                    help="Confirm missing native surface using bounded extra COLMAP views")
     q.add_argument("--confirmation-settings", type=Path,
