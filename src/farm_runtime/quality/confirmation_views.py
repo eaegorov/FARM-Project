@@ -207,10 +207,7 @@ def measure(args):
             & (share >= config["refinement"]["minimum_visible_share"])
         )
         weak = np.setdiff1d(item.indices[mask], all_owned, assume_unique=True)
-        # Relative splat count is not missing surface area: a dense body can
-        # hide a useful sparse handle or frame. Bound work by the camera budget
-        # and rank candidates by spatial coverage below, not by this ratio.
-        if len(weak) < 128:
+        if len(weak) < 128 or len(weak) < 0.15 * len(core):
             continue
         core_points = gs.means_m[core]
         weak_points = gs.means_m[weak]
@@ -255,7 +252,7 @@ def measure(args):
         policy=dict(
             minimum_owned=64,
             minimum_weak=128,
-            relative_gaussian_count_used_for_admission=False,
+            minimum_weak_to_owned_ratio=0.15,
             minimum_purity=config["refinement"]["minimum_global_purity"],
             minimum_visible_share=config["refinement"]["minimum_visible_share"],
             positive_timestamps=1,
