@@ -893,6 +893,11 @@ def compile_plan(args):
     model_root = getattr(args, "yoloe_model_root", None)
     checkpoint = getattr(args, "yoloe_checkpoint", None)
     vocabulary = getattr(args, "yoloe_vocabulary", None)
+    label_refinement = getattr(args, "label_refinement", False)
+    if type(label_refinement) is not bool:
+        raise ValueError("label refinement flag must be boolean")
+    if label_refinement and (detector != "yoloe" or checkpoint is None or whole_objects):
+        raise ValueError("label refinement requires an explicit text YOLOE checkpoint and preserved scope identities")
     confidence = getattr(args, "detector_confidence", 0.4)
     if detector not in {"sam3", "yoloe"}:
         raise ValueError("detector must be sam3 or yoloe")
@@ -1606,6 +1611,42 @@ def compile_plan(args):
             catalog=f"{q}/object_assembly/catalog.json",
             native_masks=f"{q}/object_assembly/object_masks.npz",
         )
+    if label_refinement:
+        source_catalog = artifacts["catalog"]
+        source_masks = artifacts["native_masks"]
+        prefix = f"{q}/label_refinement"
+        queries = f"{prefix}/queries/manifest.json"
+        proposals = f"{prefix}/proposals/manifest.json"
+        selection = f"{prefix}/selection/manifest.json"
+        revised_native = f"{prefix}/native/manifest.json"
+        add("label_queries", "label-refinement", [
+            "prepare", "--native", final_native, "--catalog", source_catalog,
+            "--output", f"{prefix}/queries"], queries, [final_native, source_catalog, source_masks])
+        stages[-1]["outputs"].append(f"{prefix}/queries/vocabulary.txt")
+        add("label_proposals", "label-refinement", [
+            "infer", "--input", queries, "--checkpoint", checkpoint,
+            "--model-root", model_root, "--output", f"{prefix}/proposals"],
+            proposals, [queries, checkpoint], detector_runtime)
+        stages[-1]["outputs"].append(f"{prefix}/proposals/proposals.npz")
+        add("label_selection", "label-refinement", [
+            "select", "--input", queries, "--proposals", proposals,
+            "--output", f"{prefix}/selection"], selection,
+            [queries, proposals, f"{prefix}/proposals/proposals.npz"])
+        stages[-1]["outputs"].append(f"{prefix}/selection/input.json")
+        add("label_native", "scene-profile", [
+            "apply-refinement", "--native", final_native, "--selection", selection,
+            "--alternatives", args.alternatives, "--output", f"{prefix}/native"],
+            revised_native, [final_native, selection], "geometry")
+        add("label_catalog", "label-refinement-catalog", [
+            "--selection", selection, "--native", revised_native,
+            "--output", f"{prefix}/catalog"], f"{prefix}/catalog/catalog.json",
+            [selection, revised_native, source_catalog, source_masks], "geometry")
+        stages[-1]["outputs"].extend([
+            f"{prefix}/catalog/manifest.json", f"{prefix}/catalog/object_masks.npz",
+            f"{prefix}/catalog/raw_object_masks.npz"])
+        artifacts.update(
+            source_label_catalog=source_catalog, label_refinement=selection,
+            catalog=f"{prefix}/catalog/catalog.json", native_masks=f"{prefix}/catalog/object_masks.npz")
     return dict(
         schema_version=1,
         project_root=str(args.project_root),
@@ -1623,6 +1664,7 @@ def compile_plan(args):
                 association="geometry",
                 visual_features_used=False,
             ),
+            label_refinement=label_refinement,
             camera_policy=camera_policy,
             retained_primary_plan=str(retained_primary) if retained_primary else None,
             retained_adaptive_plan=(
@@ -1799,6 +1841,10 @@ def main(argv=None):
         action="append",
         default=[],
         help="Compatible proposal manifests reused by refinement before new inference",
+    )
+    q.add_argument(
+        "--label-refinement", action="store_true",
+        help="Opt in to repeated low-score queries of existing named objects after catalog assembly",
     )
     args = p.parse_args(argv)
     if args.output.exists():

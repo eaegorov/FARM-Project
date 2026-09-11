@@ -32,6 +32,8 @@ ACTIONS = {
     "native-review": "native_review",
     "native-evaluation": "native_evaluation",
     "native-refinement": "native_refinement",
+    "label-refinement": "label_refinement",
+    "label-refinement-catalog": "label_refinement_catalog",
     "refinement-schedule": "refinement_schedule",
     "refinement": "refinement",
     "discovery": "discovery",
