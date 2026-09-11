@@ -904,11 +904,6 @@ def compile_plan(args):
         raise ValueError("surface confirmation flag must be boolean")
     confirm_surface = confirm_surface or confirmation_settings is not None
     confirmation_views = getattr(args, "confirmation_views", 16)
-    confirmation_reuse = getattr(args, "confirmation_reuse_registered", False)
-    if type(confirmation_reuse) is not bool:
-        raise ValueError("confirmation reuse flag must be boolean")
-    if confirmation_reuse and not confirm_surface:
-        raise ValueError("registered view reuse requires surface confirmation")
     if confirm_surface:
         if detector != "yoloe" or checkpoint is None or whole_objects:
             raise ValueError("surface confirmation requires explicit text YOLOE and preserved identities")
@@ -1703,8 +1698,7 @@ def compile_plan(args):
         base_inputs = [final_native, source_catalog, source_masks, confirmation_settings]
         phases = [
             ("measure", "candidates.json", "geometry", []),
-            ("plan", "camera_plan.json", "geometry",
-             ["--reuse-registered-views"] if confirmation_reuse else []),
+            ("plan", "camera_plan.json", "geometry", []),
             ("prepare", "preparation_status.json", "geometry", []),
             ("register", "registration_status.json", "geometry", []),
             ("segment", "segmentation_status.json", detector_runtime,
@@ -1744,7 +1738,6 @@ def compile_plan(args):
             ),
             label_refinement=label_refinement,
             surface_confirmation=dict(enabled=confirm_surface,
-                reuse_registered_views=confirmation_reuse,
                 views=confirmation_views if confirm_surface else 0,
                 settings=str(confirmation_settings) if confirmation_settings else None),
             camera_policy=camera_policy,
@@ -1878,8 +1871,6 @@ def main(argv=None):
     q.add_argument("--confirmation-settings", type=Path,
                    help="Opt in to bounded surface confirmation using the original scene preparation settings")
     q.add_argument("--confirmation-views", type=int, default=16)
-    q.add_argument("--confirmation-reuse-registered", action="store_true",
-                   help="Experimentally reuse prepared views that are new to an object's physical observation history")
     q.add_argument("--runtimes", type=Path)
     q.add_argument("--scene-id", required=True)
     q.add_argument(
