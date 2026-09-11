@@ -226,6 +226,8 @@ def _require_sections(config: Mapping[str, Any]) -> None:
         finite("candidate", "surface_voxel_m", minimum=0, minimum_open=True)
     if config["candidate"].get("depth_gate_policy", "surface") not in ("surface", "not_behind"):
         raise ValueError("candidate.depth_gate_policy must be surface or not_behind")
+    if type(config["candidate"].get("use_rendered_depth_spread", False)) is not bool:
+        raise ValueError("candidate.use_rendered_depth_spread must be boolean")
     if "rendered_recovery_budget" in config["candidate"]:
         if integer("candidate", "rendered_recovery_budget", minimum=0) > 8:
             raise ValueError("candidate.rendered_recovery_budget must be at most 8")
@@ -1512,6 +1514,8 @@ def accumulate_build_evidence(
 
     rows: list[dict[str, Any]] = []
     render_vjp_seconds = 0.0
+    depth_spread_seconds = 0.0
+    use_spread = config["candidate"].get("use_rendered_depth_spread", False)
     maximum_objects = int(config["render"]["maximum_object_channels_per_call"])
     invariant_tolerance = float(config["render"]["invariant_tolerance"])
     for timestamp_rank, timestamp in enumerate(sorted(grouped, key=int), 1):
@@ -1535,6 +1539,17 @@ def accumulate_build_evidence(
                 run, frame, by_object, config
             )
             depth = np.load(frame.depth_path, mmap_mode="r")
+            spread = None
+            spread_audit = None
+            if use_spread:
+                from farm_runtime.quality.contributor_recovery import (
+                    render_depth_spread, depth_spread_gate,
+                )
+                spread_started = time.perf_counter()
+                spread, _, spread_audit = render_depth_spread(
+                    gaussians, run, frame, config
+                )
+                depth_spread_seconds += time.perf_counter() - spread_started
             ids = sorted(decoded)
             view_row = {
                 "image_id": image_id,
@@ -1545,6 +1560,8 @@ def accumulate_build_evidence(
                 "depth": depth_audit,
                 "batches": [],
             }
+            if spread_audit is not None:
+                view_row["rendered_depth_spread"] = spread_audit
             for batch_start in range(0, len(ids), maximum_objects):
                 batch_ids = ids[batch_start:batch_start + maximum_objects]
                 channels = 2 * len(batch_ids) + 1
@@ -1579,7 +1596,11 @@ def accumulate_build_evidence(
                     selected = gradient.index_select(0, index_gpu)[
                         :, [2 * column, 2 * column + 1, channels - 1]
                     ].float().cpu().numpy()
-                    gate = _depth_gate(gaussians, item, frame, depth, config)
+                    gate = (
+                        depth_spread_gate(gaussians, item, frame, depth, spread, config)
+                        if spread is not None
+                        else _depth_gate(gaussians, item, frame, depth, config)
+                    )
                     selected[~gate] = 0.0
                     if negative_evidence_exemption is not None:
                         exempt = np.asarray(negative_evidence_exemption(
@@ -1634,7 +1655,10 @@ def accumulate_build_evidence(
             "views": len(grouped[timestamp]),
             "objects": len(object_ids_at_timestamp),
         }, separators=(",", ":")), flush=True)
-    return rows, {"render_and_vjp": render_vjp_seconds}
+    timing = {"render_and_vjp": render_vjp_seconds}
+    if use_spread:
+        timing["render_depth_spread"] = depth_spread_seconds
+    return rows, timing
 
 
 def build_sparse_claims(

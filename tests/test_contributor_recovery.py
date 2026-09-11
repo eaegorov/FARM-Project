@@ -228,3 +228,19 @@ def test_recovery_requires_background_evidence_and_global_split():
     split["heldout_timestamps"] = ["0"]
     with pytest.raises(ValueError, match="disjoint"):
         recovery.recover_contributor_candidates(run, g, split, evidence, config, rows)
+
+
+@pytest.mark.parametrize("value", [1, 0, "true", None])
+def test_depth_spread_switch_requires_explicit_boolean(value):
+    _, _, _, _, config, _, _ = fixture()
+    config["candidate"]["use_rendered_depth_spread"] = value
+    with pytest.raises(ValueError, match="use_rendered_depth_spread"):
+        lift._require_sections(config)
+
+
+def test_depth_spread_is_opt_in_and_preserves_legacy_config():
+    _, _, _, _, config, _, _ = fixture()
+    assert "use_rendered_depth_spread" not in config["candidate"]
+    lift._require_sections(config)
+    config["candidate"]["use_rendered_depth_spread"] = True
+    lift._require_sections(config)

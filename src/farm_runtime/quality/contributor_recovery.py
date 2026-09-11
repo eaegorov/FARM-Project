@@ -65,9 +65,6 @@ def depth_spread_gate(gaussians, item, frame, depth, sigma, config):
 
 def _measure_view(gaussians, run, frame, object_id, config):
     """Keep the original candidate-specific foreground/background pixel policy."""
-    import torch
-    from gsplat import rasterization
-
     by_object = defaultdict(list)
     for obj in run.objects:
         for observation in obj.observations:
@@ -85,6 +82,27 @@ def _measure_view(gaussians, run, frame, object_id, config):
     )
     contributions = gradient.float().cpu().numpy()
     del gradient, alpha, weights
+    sigma, depth, depth_audit = render_depth_spread(gaussians, run, frame, config)
+    audit = dict(
+        image_id=frame.image_id,
+        physical_timestamp=frame.physical_timestamp,
+        depth=depth_source,
+        masks=masks,
+        feature_alpha_max_error=invariant,
+        depth_max_absolute_error_m=depth_audit["depth_max_absolute_error_m"],
+    )
+    return contributions, sigma, depth, audit
+
+
+def render_depth_spread(gaussians, run, frame, config):
+    """Measure compositing depth spread on the verified native camera grid.
+
+    This is a mixture statistic, not physical confidence or a new depth map.
+    Call once per frame and share the result across its object hypotheses.
+    """
+    import torch
+    from gsplat import rasterization
+
     view, intrinsic, height, width = lift.camera_tensors(run, frame)
     z = (gaussians.means @ view[0, 2, :3] + view[0, 2, 3]) * run.meters_per_scene_unit
     with torch.inference_mode():
@@ -110,15 +128,15 @@ def _measure_view(gaussians, run, frame, object_id, config):
     delta = float(np.max(np.abs(np.where(valid, expected, 0) - depth)))
     if delta > float(config["render"]["alignment_guard_max_absolute_depth_error_m"]):
         raise ValueError("depth moments do not reproduce the registered native depth")
-    audit = dict(
-        image_id=frame.image_id,
-        physical_timestamp=frame.physical_timestamp,
-        depth=depth_source,
-        masks=masks,
-        feature_alpha_max_error=invariant,
-        depth_max_absolute_error_m=delta,
+    return (
+        sigma,
+        depth,
+        dict(
+            depth_max_absolute_error_m=delta,
+            depth_sigma_multiplier=DEPTH_SIGMA_MULTIPLIER,
+            physical_uncertainty_calibrated=False,
+        ),
     )
-    return contributions, sigma, depth, audit
 
 
 def _aggregate(item, measurements, gaussians, config):
