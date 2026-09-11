@@ -39,7 +39,7 @@ def export(catalog_path, confirmation_path, output):
     catalog = json.loads(catalog_path.read_text())
     confirmation = json.loads(confirmation_path.read_text())
     native_source = catalog.get(
-        "native_output", catalog.get("source_native_output", {})
+        "source_native_output", catalog.get("native_output", {})
     )
     if (
         catalog.get("schema")
@@ -59,7 +59,9 @@ def export(catalog_path, confirmation_path, output):
     )
     reports = [json.loads(checked_file(p).read_text()) for p in native["reports"]]
     report = next(r for r in reports if r["mode"] == "exclusions_on")
-    original = load_bank(checked_file(report["bank"]))
+    original = load_bank(
+        checked_file(confirmation.get("source_original_bank", report["bank"]))
+    )
     confirmed = load_bank(checked_file(confirmation["mask_bank"]))
     descriptor = dict(catalog["native_mask_bank"])
     descriptor["path"] = str(catalog_path.parent / descriptor["path"])
@@ -141,6 +143,8 @@ def export(catalog_path, confirmation_path, output):
         source_catalog=describe_file(catalog_path),
         source_native_output=native_source,
         native_bank_source=describe_file(bank_path),
+        raw_native_mask_bank=confirmation["mask_bank"],
+        confirmed_native_output=confirmation["source_extended_native"],
         native_bank_stage="confirmed_surface_preserving_catalog_identities",
         status="DEVELOPMENT_CONFIRMED_SURFACE",
         surface_confirmation=describe_file(confirmation_path),

@@ -20,6 +20,7 @@ ACTIONS = {
     "surface-validation": "surface_validation",
     "surface-tracker": "surface_tracker",
     "surface-confirmation": "surface_confirmation",
+    "confirmation-views": "confirmation_views",
     "confirmation-catalog": "confirmation_catalog",
     "scope-review": "scope_review",
     "scope-families": "scope_family_review",

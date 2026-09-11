@@ -898,6 +898,17 @@ def compile_plan(args):
         raise ValueError("label refinement flag must be boolean")
     if label_refinement and (detector != "yoloe" or checkpoint is None or whole_objects):
         raise ValueError("label refinement requires an explicit text YOLOE checkpoint and preserved scope identities")
+    confirmation_settings = getattr(args, "confirmation_settings", None)
+    confirm_surface = getattr(args, "surface_confirmation", False)
+    if type(confirm_surface) is not bool:
+        raise ValueError("surface confirmation flag must be boolean")
+    confirm_surface = confirm_surface or confirmation_settings is not None
+    confirmation_views = getattr(args, "confirmation_views", 16)
+    if confirm_surface:
+        if detector != "yoloe" or checkpoint is None or whole_objects:
+            raise ValueError("surface confirmation requires explicit text YOLOE and preserved identities")
+        if type(confirmation_views) is not int or not 1 <= confirmation_views <= 16:
+            raise ValueError("confirmation view budget must be in 1..16")
     confidence = getattr(args, "detector_confidence", 0.4)
     if detector not in {"sam3", "yoloe"}:
         raise ValueError("detector must be sam3 or yoloe")
@@ -1647,6 +1658,44 @@ def compile_plan(args):
         artifacts.update(
             source_label_catalog=source_catalog, label_refinement=selection,
             catalog=f"{prefix}/catalog/catalog.json", native_masks=f"{prefix}/catalog/object_masks.npz")
+        final_native = revised_native
+    if confirm_surface:
+        prefix = f"{q}/surface_confirmation"
+        source_catalog = artifacts["catalog"]
+        source_masks = artifacts["native_masks"]
+        if confirmation_settings is None:
+            confirmation_settings = f"{q}/surface_confirmation_settings/scene.json"
+            add("confirmation_settings", "confirmation-views",
+                ["settings", "--native", final_native, "--catalog", source_catalog,
+                 "--output", f"{q}/surface_confirmation_settings"], confirmation_settings,
+                [final_native, source_catalog, source_masks])
+        common = ["--native", final_native, "--catalog", source_catalog,
+                  "--settings", confirmation_settings, "--view-budget", confirmation_views,
+                  "--alternatives", args.alternatives, "--output", prefix]
+        base_inputs = [final_native, source_catalog, source_masks, confirmation_settings]
+        phases = [
+            ("measure", "candidates.json", "geometry", []),
+            ("plan", "camera_plan.json", "geometry", []),
+            ("prepare", "preparation_status.json", "geometry", []),
+            ("register", "registration_status.json", "geometry", []),
+            ("segment", "segmentation_status.json", detector_runtime,
+             ["--model-root", model_root, "--checkpoint", checkpoint,
+              "--vocabulary", f"{q}/vocabulary/vocabulary.txt", "--confidence", confidence, *up_args]),
+            ("match", "matching.json", "geometry", []),
+            ("lift", "native/manifest.json", "geometry", []),
+            ("finish", "catalog/catalog.json", "geometry", []),
+        ]
+        prior_output = None
+        for phase, artifact, runtime, extras in phases:
+            stage_inputs = [*base_inputs, *([prior_output] if prior_output else [])]
+            if phase == "segment":
+                stage_inputs += [checkpoint, f"{q}/vocabulary/vocabulary.txt"]
+            add(f"confirmation_{phase}", "confirmation-views", [phase, *common, *extras],
+                f"{prefix}/{artifact}", stage_inputs, runtime)
+            prior_output = f"{prefix}/{artifact}"
+        artifacts.update(source_confirmation_catalog=source_catalog,
+            surface_confirmation=f"{prefix}/confirmation/manifest.json",
+            catalog=f"{prefix}/catalog/catalog.json", native_masks=f"{prefix}/catalog/object_masks.npz")
     return dict(
         schema_version=1,
         project_root=str(args.project_root),
@@ -1665,6 +1714,9 @@ def compile_plan(args):
                 visual_features_used=False,
             ),
             label_refinement=label_refinement,
+            surface_confirmation=dict(enabled=confirm_surface,
+                views=confirmation_views if confirm_surface else 0,
+                settings=str(confirmation_settings) if confirmation_settings else None),
             camera_policy=camera_policy,
             retained_primary_plan=str(retained_primary) if retained_primary else None,
             retained_adaptive_plan=(
@@ -1789,6 +1841,11 @@ def main(argv=None):
     q.add_argument("--explore-uncovered", action="store_true", help="Use spare adaptive budget for unseen camera directions and positions")
     q.add_argument("--target-timestamps", type=int, choices=(2, 3, 4),
                    help="Seek independent object confirmations within the adaptive view budget")
+    q.add_argument("--surface-confirmation", action="store_true",
+                   help="Confirm missing native surface using bounded extra COLMAP views")
+    q.add_argument("--confirmation-settings", type=Path,
+                   help="Opt in to bounded surface confirmation using the original scene preparation settings")
+    q.add_argument("--confirmation-views", type=int, default=16)
     q.add_argument("--runtimes", type=Path)
     q.add_argument("--scene-id", required=True)
     q.add_argument(

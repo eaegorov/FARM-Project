@@ -145,13 +145,59 @@ def _native(path):
     return doc, run, manifest, reports[0], load_bank(checked_file(reports[0]["bank"]))
 
 
-def confirm(original_path, extended_path, candidates_path, output):
+def preserve_current_evidence(native, current):
+    """A prior exporter may have preserved float32 evidence across a rerender.
+
+    Accept only the identical raw membership and timestamp support; never absorb
+    additional points or an alternate ownership into this source binding.
+    """
+
+    def occupied(bank):
+        return {
+            int(g): slice(bank["indptr"][i], bank["indptr"][i + 1])
+            for i, g in enumerate(bank["object_ids"])
+            if bank["indptr"][i + 1] > bank["indptr"][i]
+        }
+
+    old_rows, new_rows = occupied(native), occupied(current)
+    if old_rows.keys() != new_rows.keys():
+        raise ValueError("accepted bank must reproduce native memberships and times")
+    for gid, before in old_rows.items():
+        after = new_rows[gid]
+        for key in ("indices", "timestamp_support"):
+            if not np.array_equal(native[key][before], current[key][after]):
+                raise ValueError(
+                    "accepted bank must reproduce native memberships and times"
+                )
+        if not np.allclose(
+            native["confidence"][before],
+            current["confidence"][after],
+            rtol=0,
+            atol=2 * np.finfo(np.float32).eps,
+        ):
+            raise ValueError("accepted bank confidence differs beyond float32 roundoff")
+    return current
+
+
+def confirm(
+    original_path, extended_path, candidates_path, output, *, current_bank=None
+):
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
 
     if output.exists():
         raise ValueError("confirmation output must be new")
     started = time.monotonic()
     od, _, original, oreport, a = _native(original_path)
+    original_bank = oreport["bank"]
+    if current_bank is not None:
+        a = preserve_current_evidence(a, load_bank(current_bank))
+        if not set(map(int, a["object_ids"])) <= {
+            o["object_id"] for o in original["objects"]
+        }:
+            raise ValueError(
+                "accepted bank contains identities outside the native input"
+            )
+        original_bank = describe_file(current_bank)
     nd, run, current, nreport, b = _native(extended_path)
     verify_extension(original, current)
     if od["config"]["sha256"] != nd["config"]["sha256"]:
@@ -332,6 +378,7 @@ def confirm(original_path, extended_path, candidates_path, output):
             schema="farm.surface-confirmation.v1",
             source_implementation=describe_file(Path(__file__)),
             source_original_native=describe_file(original_path),
+            source_original_bank=original_bank,
             source_extended_native=describe_file(extended_path),
             source_candidates=describe_file(candidates_path),
             source_ply=current["source_ply"],
@@ -360,8 +407,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("original-native", "extended-native", "candidates", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--current-bank", type=Path)
     args = parser.parse_args(argv)
-    confirm(args.original_native, args.extended_native, args.candidates, args.output)
+    confirm(
+        args.original_native,
+        args.extended_native,
+        args.candidates,
+        args.output,
+        current_bank=args.current_bank,
+    )
 
 
 if __name__ == "__main__":

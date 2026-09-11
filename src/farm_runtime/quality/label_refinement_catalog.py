@@ -206,6 +206,7 @@ def export(selection_path, native_path, output):
         source_native_input=expected_input,
         source_native_output=describe_file(native_path),
         native_bank_source=describe_file(bank_path),
+        raw_native_mask_bank=describe_file(raw_path),
         native_bank_stage="label_refinement_preserving_unmodified_owners",
         source_memberships_preserved_exactly=not bool(changed),
         status="DEVELOPMENT_LABEL_REFINEMENT",
@@ -214,6 +215,8 @@ def export(selection_path, native_path, output):
         release_eligible=False,
         label_refinement=describe_file(selection_path),
     )
+    # Only one authoritative native source may survive a refinement.
+    result.pop("native_output", None)
     write_json(output / "catalog.json", result)
     write_json(
         output / "manifest.json",
