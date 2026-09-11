@@ -279,6 +279,15 @@ def measure(args):
     )
 
 
+def camera_is_new_for_object(
+    camera, observed_timestamps, original_names, *, reuse_registered=False
+):
+    """A prepared camera may be new to an object, never to its physical clock."""
+    if str(camera["timestamp"]) in observed_timestamps:
+        return False
+    return reuse_registered or camera["name"] not in original_names
+
+
 def plan_cameras(args):
     import re
     from farm_runtime.colmap_pose_reader import read_colmap_cameras_and_poses
@@ -404,7 +413,12 @@ def plan_cameras(args):
         rows = []
         centre = np.median(points, axis=0)
         for camera in camera_rows.values():
-            if camera["timestamp"] in existing or camera["name"] in original_names:
+            if not camera_is_new_for_object(
+                camera,
+                existing,
+                original_names,
+                reuse_registered=getattr(args, "reuse_registered_views", False),
+            ):
                 continue
             wc = weak_tracks.get(camera["image_id"], 0)
             cc = core_tracks.get(camera["image_id"], 0)
@@ -556,6 +570,8 @@ def plan_cameras(args):
         selected=selected,
         view_budget=view_budget,
         unique_physical_capture_per_selected_view=True,
+        reuse_registered_views=getattr(args, "reuse_registered_views", False),
+        selected_registered_views=sum(r["name"] in original_names for r in selected),
         preparation_names=preparation,
         anchors=anchors,
         candidates=candidates,
@@ -1081,6 +1097,11 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--settings", type=Path)
     parser.add_argument("--view-budget", type=int, default=16)
+    parser.add_argument(
+        "--reuse-registered-views",
+        action="store_true",
+        help="Consider prepared views not yet observing this object; preserve physical-time independence.",
+    )
     parser.add_argument("--alternatives", type=int, default=16)
     for name in ["model-root", "checkpoint", "vocabulary"]:
         parser.add_argument("--" + name, type=Path)
