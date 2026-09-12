@@ -954,3 +954,30 @@ def test_native_consensus_rebinds_native_and_appearance_to_same_geometry(tmp_pat
     with pytest.raises(ValueError,match='namespace'):compile_plan(args)
     args.recovery_groups=0;args.native_view_consensus='true'
     with pytest.raises(ValueError,match='boolean'):compile_plan(args)
+
+
+def test_final_identity_stage_preserves_upstream_groups_and_precedes_final_boxes(tmp_path):
+    args = SimpleNamespace(initial_views=12, adaptive_views=8, vocabulary_views=8,
+        native_groups=128, semantic_groups=64, alternatives=16, world_up=[0,-1,0],
+        runtimes=None, rgbd=tmp_path/'rgbd', ply=tmp_path/'scene.ply',
+        vlm_model=tmp_path/'vlm', sam_model=tmp_path/'sam', project_root=tmp_path,
+        scene_id='another_scene', output_root=tmp_path/'output',
+        catalog_identities=True, final_geometry=True)
+    plan = compile_plan(args)
+    stages = {s['id']: s for s in plan['pipeline']['stages']}
+    assert 'native_association' not in stages
+    for name in ('native', 'appearance'):
+        command = stages[name]['command']
+        assert command[command.index('--geometry')+1] == '${run_dir}/quality/geometry/manifest.json'
+    identity = stages['catalog_identities']
+    assert identity['needs'] == ['catalog']
+    assert '${run_dir}/quality/native_evidence/manifest.json' in identity['fingerprint_inputs']
+    assert stages['final_geometry']['needs'] == ['catalog_identities']
+    assert '${run_dir}/quality/catalog_identities/catalog.json' in stages['final_geometry']['fingerprint_inputs']
+    args.native_view_consensus = True
+    with pytest.raises(ValueError, match='one identity stage'):
+        compile_plan(args)
+    args.native_view_consensus = False
+    args.refinement_crops = 1
+    with pytest.raises(ValueError, match='original masks'):
+        compile_plan(args)

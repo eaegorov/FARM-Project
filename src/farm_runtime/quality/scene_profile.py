@@ -937,6 +937,13 @@ def compile_plan(args):
         raise ValueError("coverage group budget must be in 0..16")
     total_recovery = recovery_budget + coverage_budget
     native_consensus = getattr(args, "native_view_consensus", False)
+    catalog_identities = getattr(args, "catalog_identities", False)
+    if type(catalog_identities) is not bool:
+        raise ValueError("catalog identities must be boolean")
+    if catalog_identities and native_consensus:
+        raise ValueError("select one identity stage: early association or final catalog")
+    if catalog_identities and total_recovery:
+        raise ValueError("catalog identities require unchanged source observation namespace")
     if type(native_consensus) is not bool:
         raise ValueError("native view consensus must be boolean")
     if native_consensus and total_recovery:
@@ -945,6 +952,8 @@ def compile_plan(args):
         raise ValueError("combined recovery/coverage group budget must be at most16")
     recovery_views = min(24, 12 + 2 * coverage_budget)
     crop_budget = getattr(args, "refinement_crops", 0)
+    if catalog_identities and crop_budget:
+        raise ValueError("catalog identities require original masks; crop refinement invalidates source scope")
     if type(crop_budget) is not int or not 0 <= crop_budget <= 32:
         raise ValueError("refinement crop budget must be in 0..32")
     if (detector == "sam3" or total_recovery or crop_budget) and not getattr(
@@ -1418,7 +1427,7 @@ def compile_plan(args):
             completed=True,
         )
     effective_geometry = f"{q}/geometry/manifest.json"
-    if native_consensus:
+    if native_consensus or catalog_identities:
         anchors = f"{q}/native_evidence/manifest.json"
         add(
             "native_evidence", "native-evidence",
@@ -1427,6 +1436,7 @@ def compile_plan(args):
              *up_args, "--output", f"{q}/native_evidence"],
             anchors, [effective_geometry, args.ply], "geometry",
         )
+    if native_consensus:
         add(
             "native_association", "native-association",
             ["--geometry", effective_geometry, "--anchors", anchors,
@@ -1719,6 +1729,18 @@ def compile_plan(args):
         artifacts.update(source_confirmation_catalog=source_catalog,
             surface_confirmation=f"{prefix}/confirmation/manifest.json",
             catalog=f"{prefix}/catalog/catalog.json", native_masks=f"{prefix}/catalog/object_masks.npz")
+    if catalog_identities:
+        source_catalog, source_masks = artifacts["catalog"], artifacts["native_masks"]
+        prefix = f"{q}/catalog_identities"
+        add("catalog_identities", "catalog-identities", [
+            "--catalog", source_catalog, "--anchors", anchors,
+            *up_args, "--output", prefix], f"{prefix}/catalog.json",
+            [source_catalog, source_masks, anchors, args.ply], "geometry")
+        stages[-1]["outputs"].extend([
+            f"{prefix}/object_masks.npz", f"{prefix}/identity_review.json"])
+        artifacts.update(source_identity_catalog=source_catalog,
+                         catalog_identity_review=f"{prefix}/identity_review.json",
+                         catalog=f"{prefix}/catalog.json", native_masks=f"{prefix}/object_masks.npz")
     final_geometry = getattr(args, "final_geometry", False)
     if type(final_geometry) is not bool:
         raise ValueError("final_geometry must be boolean")
@@ -1749,6 +1771,7 @@ def compile_plan(args):
                 association=("geometry_and_native_view_consensus" if native_consensus else "geometry"),
                 visual_features_used=False,
             ),
+            catalog_identities=dict(enabled=catalog_identities, original_memberships_preserved=True),
             label_refinement=label_refinement,
             final_geometry=dict(enabled=final_geometry, membership_preserved=True),
             surface_confirmation=dict(enabled=confirm_surface,
@@ -1875,6 +1898,8 @@ def main(argv=None):
     q.add_argument("--yoloe-vocabulary", type=Path)
     q.add_argument("--detector-confidence", type=float, default=0.4)
     q.add_argument("--depth-consistent-association", action="store_true")
+    q.add_argument("--catalog-identities", action="store_true",
+                   help="Confirm final object aliases through native view consensus; preserve all selected Gaussian rows")
     q.add_argument("--native-view-consensus", action="store_true",
                    help="Experimentally confirm observation identity through original Gaussian contributors in other views")
     q.add_argument("--explore-uncovered", action="store_true", help="Use spare adaptive budget for unseen camera directions and positions")
