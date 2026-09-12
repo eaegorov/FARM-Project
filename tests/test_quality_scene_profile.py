@@ -974,6 +974,17 @@ def test_final_identity_stage_preserves_upstream_groups_and_precedes_final_boxes
     assert '${run_dir}/quality/native_evidence/manifest.json' in identity['fingerprint_inputs']
     assert stages['final_geometry']['needs'] == ['catalog_identities']
     assert '${run_dir}/quality/catalog_identities/catalog.json' in stages['final_geometry']['fingerprint_inputs']
+    args.catalog_observations = True
+    observed = compile_plan(args)
+    expanded = {s['id']: s for s in observed['pipeline']['stages']}
+    assert expanded['catalog_observations']['needs'] == ['catalog_identities']
+    assert expanded['final_geometry']['needs'] == ['catalog_observations']
+    assert '${run_dir}/quality/catalog_observations/catalog.json' in expanded['final_geometry']['fingerprint_inputs']
+    args.catalog_identities = False
+    with pytest.raises(ValueError, match='require final catalog identities'):
+        compile_plan(args)
+    args.catalog_identities = True
+    args.catalog_observations = False
     args.native_view_consensus = True
     with pytest.raises(ValueError, match='one identity stage'):
         compile_plan(args)

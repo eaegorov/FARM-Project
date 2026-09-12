@@ -940,6 +940,9 @@ def compile_plan(args):
     catalog_identities = getattr(args, "catalog_identities", False)
     if type(catalog_identities) is not bool:
         raise ValueError("catalog identities must be boolean")
+    catalog_observations = getattr(args, "catalog_observations", False)
+    if type(catalog_observations) is not bool or (catalog_observations and not catalog_identities):
+        raise ValueError("catalog observations require final catalog identities")
     if catalog_identities and native_consensus:
         raise ValueError("select one identity stage: early association or final catalog")
     if catalog_identities and total_recovery:
@@ -1741,6 +1744,16 @@ def compile_plan(args):
         artifacts.update(source_identity_catalog=source_catalog,
                          catalog_identity_review=f"{prefix}/identity_review.json",
                          catalog=f"{prefix}/catalog.json", native_masks=f"{prefix}/object_masks.npz")
+    if catalog_observations:
+        source_catalog, source_masks = artifacts["catalog"], artifacts["native_masks"]
+        prefix = f"{q}/catalog_observations"
+        add("catalog_observations", "catalog-observations", [
+            "--catalog", source_catalog, *up_args, "--output", prefix],
+            f"{prefix}/catalog.json", [source_catalog, source_masks, args.ply], "geometry")
+        stages[-1]["outputs"].extend([f"{prefix}/object_masks.npz", f"{prefix}/identity_review.json"])
+        artifacts.update(source_observation_catalog=source_catalog,
+                         catalog_observation_review=f"{prefix}/identity_review.json",
+                         catalog=f"{prefix}/catalog.json", native_masks=f"{prefix}/object_masks.npz")
     final_geometry = getattr(args, "final_geometry", False)
     if type(final_geometry) is not bool:
         raise ValueError("final_geometry must be boolean")
@@ -1772,6 +1785,7 @@ def compile_plan(args):
                 visual_features_used=False,
             ),
             catalog_identities=dict(enabled=catalog_identities, original_memberships_preserved=True),
+            catalog_observations=dict(enabled=catalog_observations, original_memberships_preserved=True),
             label_refinement=label_refinement,
             final_geometry=dict(enabled=final_geometry, membership_preserved=True),
             surface_confirmation=dict(enabled=confirm_surface,
@@ -1900,6 +1914,8 @@ def main(argv=None):
     q.add_argument("--depth-consistent-association", action="store_true")
     q.add_argument("--catalog-identities", action="store_true",
                    help="Confirm final object aliases through native view consensus; preserve all selected Gaussian rows")
+    q.add_argument("--catalog-observations", action="store_true",
+                   help="Verify whole-object aliases from visible projections of confirmed masks after catalog identities")
     q.add_argument("--native-view-consensus", action="store_true",
                    help="Experimentally confirm observation identity through original Gaussian contributors in other views")
     q.add_argument("--explore-uncovered", action="store_true", help="Use spare adaptive budget for unseen camera directions and positions")

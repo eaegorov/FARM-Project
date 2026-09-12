@@ -34,6 +34,7 @@ ACTIONS = {
     "native-evidence": "native_evidence",
     "native-association": "native_association",
     "catalog-identities": "catalog_identity",
+    "catalog-observations": "catalog_observations",
     "native-review": "native_review",
     "native-evaluation": "native_evaluation",
     "native-refinement": "native_refinement",

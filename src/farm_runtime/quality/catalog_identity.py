@@ -82,13 +82,18 @@ def select_catalog_families(catalog, geometry, merged_groups, cannot_links):
     return families, proposals
 
 
-def export(catalog_path, anchors_path, output, world_up):
+def export(catalog_path, anchors_path, output, world_up, *, visible_observations=False, excluded_timestamps=()):
     from farm_runtime.quality.scope_assembly import coalesce_owned_memberships, remap_scope_relations
     from farm_runtime.quality.scene_catalog import geometry_status
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
 
     started = time.monotonic()
-    catalog_path, anchors_path, output = map(lambda p: Path(p).resolve(), (catalog_path, anchors_path, output))
+    catalog_path, output = Path(catalog_path).resolve(), Path(output).resolve()
+    anchors_path = Path(anchors_path).resolve() if anchors_path is not None else None
+    if not visible_observations and anchors_path is None:
+        raise ValueError("source anchors required for original consensus")
+    if excluded_timestamps and not visible_observations:
+        raise ValueError("timestamp exclusions apply to visible observations only")
     if output.exists():
         raise ValueError('new catalog identity output required')
     source = describe_file(catalog_path)
@@ -124,10 +129,16 @@ def export(catalog_path, anchors_path, output, world_up):
         scratch = Path(scratch)
         # Rechecks original inputs, array self-identities, independent times,
         # witness scope, all cannot-links, and source-component preservation.
-        run_cached(geometry_path, anchors_path, scratch/'association')
-        comparison = json.loads((scratch/'association/comparison.json').read_text())
-        proof = json.loads((scratch/'association/evidence.json').read_text())['native_view_consensus']
-        families, decisions = select_catalog_families(catalog, geometry, comparison['merged_groups'], evidence['cannot_link_pairs'])
+        if visible_observations:
+            from farm_runtime.quality.catalog_observations import build_observation_evidence
+            merged_groups, proof = build_observation_evidence(
+                catalog_path, catalog, geometry, bank, excluded_timestamps=excluded_timestamps)
+        else:
+            run_cached(geometry_path, anchors_path, scratch/'association')
+            comparison = json.loads((scratch/'association/comparison.json').read_text())
+            proof = json.loads((scratch/'association/evidence.json').read_text())['native_view_consensus']
+            merged_groups = comparison['merged_groups']
+        families, decisions = select_catalog_families(catalog, geometry, merged_groups, evidence['cannot_link_pairs'])
         merged = coalesce_owned_memberships(bank, families) if families else bank
         old_order, new_order = np.argsort(bank['indices']), np.argsort(merged['indices'])
         for field in ('indices', 'confidence', 'timestamp_support'):
@@ -189,7 +200,7 @@ def export(catalog_path, anchors_path, output, world_up):
                            candidate_labels=sorted({label for member in family for label in rows[member]['candidate_labels']}),
                            independent_timestamps=len({nodes[n]['timestamp'] for g in source_ids for n in source_groups[g]['members']}),
                            native_independent_timestamps=len(native_times),
-                           object_family=dict(member_ids=source_ids, policy='native_consensus_identity_only',
+                           object_family=dict(member_ids=source_ids, policy=('visible_observation_identity_only' if visible_observations else 'native_consensus_identity_only'),
                                               catalog_member_ids=family, source_catalog=source),
                            identity_semantics=dict(inherited_from_object_id=oid, description_regenerated=False,
                                                    verification='Prior annotation retained; geometry agreement is not semantic validation.'),
@@ -213,7 +224,7 @@ def export(catalog_path, anchors_path, output, world_up):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, target)
         audit = dict(schema='farm.catalog-identity-review.v1', source_catalog=source,
-                     source_geometry=catalog['object_id_namespace']['geometry'], source_anchors=describe_file(anchors_path),
+                     source_geometry=catalog['object_id_namespace']['geometry'], source_anchors=describe_file(anchors_path) if anchors_path is not None else None,
                      source_bank=describe_file(bank_path), association_proof=proof, decisions=decisions,
                      families=families, old_to_canonical={str(oid): canonical.get(oid, oid) for oid in rows},
                      original_records=len(rows), final_records=len(objects), merged_families=len(families),
