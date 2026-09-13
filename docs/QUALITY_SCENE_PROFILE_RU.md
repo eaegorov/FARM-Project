@@ -678,10 +678,13 @@ native-подтверждения после добора кадров, но о�
 стабильность рамки. Расширение списка само по себе не доказывает принадлежность
 точки предмету. Эта опция не меняет детектор, подписи или объединение записей.
 
-Сочетание для дальнейшей разработки:
-`confirmed-quality --catalog-identities --catalog-observations --surface-candidate-pool extended-native --final-geometry`.
-Опция требует включённого подтверждения поверхности; профиль `confirmed-quality`
-его включает. Проверен и прямой интерфейс `quality surface-confirmation` с
+Для дальнейшей разработки к генератору `farm quality scene-profile plan`
+добавляются `--surface-confirmation --catalog-identities --catalog-observations
+--surface-candidate-pool extended-native --final-geometry` вместе с основными
+параметрами сцены из примера выше. `confirmed-quality` в отчётах — историческое
+название набора настроек, а не отдельная команда или встроенный CLI preset.
+Готовый JSON выполняется через `farm run --config PATH --run-id NEW_RUN_ID`.
+Проверен и прямой интерфейс `quality surface-confirmation` с
 `--candidate-pool extended-native`.
 
 На семи сохранённых сборках проверены 418 конечных записей: 48 масок изменились,
