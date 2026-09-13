@@ -49,6 +49,18 @@ class ConfirmationTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(keep, [False, False, False, True, False])
 
+    def test_extended_pool_keeps_ownership_and_independent_support_gates(self):
+        ids = np.array([10, 11, 12, 13, 14])
+        support = np.array([4, 3, 1, 2, 2])
+        weak = np.array([10, 11, 12, 13])
+        owned = np.array([10, 11])
+        np.testing.assert_array_equal(
+            eligible_additions(ids, support, weak, owned, candidate_pool="extended-native"),
+            [False, False, False, True, True],
+        )
+        with self.assertRaises(ValueError):
+            eligible_additions(ids, support, weak, owned, candidate_pool="unknown")
+
     def test_disconnected_original_parts_survive_but_new_island_is_deferred(self):
         xyz = np.array(
             [[0, 0, 0], [0.01, 0, 0], [0.02, 0, 0], [4, 0, 0], [8, 0, 0], [8.01, 0, 0]]

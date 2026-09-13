@@ -92,8 +92,17 @@ def verify_extension(original, extended):
             raise ValueError("held-out evidence cannot confirm surface")
 
 
-def eligible_additions(indices, support, weak, owned):
-    return np.isin(indices, weak) & ~np.isin(indices, owned) & (support >= 2)
+CANDIDATE_POOLS = ("weak", "extended-native")
+
+
+def eligible_additions(indices, support, weak, owned, *, candidate_pool="weak"):
+    """Admit supported proposals; foreground validation still happens later."""
+    if candidate_pool not in CANDIDATE_POOLS:
+        raise ValueError("unknown surface candidate pool")
+    supported = ~np.isin(indices, owned) & (support >= 2)
+    if candidate_pool == "weak":
+        supported &= np.isin(indices, weak)
+    return supported
 
 
 def connected_additions(points, radii, original, minimum_core_neighbors):
@@ -180,10 +189,13 @@ def preserve_current_evidence(native, current):
 
 
 def confirm(
-    original_path, extended_path, candidates_path, output, *, current_bank=None
+    original_path, extended_path, candidates_path, output, *, current_bank=None,
+    candidate_pool="weak",
 ):
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
 
+    if candidate_pool not in CANDIDATE_POOLS:
+        raise ValueError("unknown surface candidate pool")
     if output.exists():
         raise ValueError("confirmation output must be new")
     started = time.monotonic()
@@ -264,6 +276,7 @@ def confirm(
             b["timestamp_support"][new],
             weak.get(f"weak_indices_{gid}", np.empty(0, np.int64)),
             a["indices"],
+            candidate_pool=candidate_pool,
         )
         extra = b["indices"][new][eligible]
         staged = {k: np.concatenate([a[k][old], b[k][new][eligible]]) for k in fields}
@@ -386,6 +399,7 @@ def confirm(
             surface_support=describe_file(output / "surface_support.npz"),
             objects=rows,
             policy=dict(
+                candidate_pool=candidate_pool,
                 original_ownership_and_evidence_preserved=True,
                 minimum_positive_physical_times=2,
                 minimum_new_positive_times=1,
@@ -408,6 +422,7 @@ def main(argv=None):
     for key in ("original-native", "extended-native", "candidates", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--current-bank", type=Path)
+    parser.add_argument("--candidate-pool", choices=CANDIDATE_POOLS, default="weak")
     args = parser.parse_args(argv)
     confirm(
         args.original_native,
@@ -415,6 +430,7 @@ def main(argv=None):
         args.candidates,
         args.output,
         current_bank=args.current_bank,
+        candidate_pool=args.candidate_pool,
     )
 
 

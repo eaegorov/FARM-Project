@@ -159,3 +159,24 @@ def test_automatic_scene_settings_are_a_regular_dag_stage(tmp_path):
         cmd = stage["command"]
         assert cmd[cmd.index("--settings") + 1] == generated
         assert generated in stage["inputs"]
+
+
+def test_extended_candidate_pool_only_changes_confirmation_finish(tmp_path):
+    args = profile_args(tmp_path)
+    args.surface_candidate_pool = "extended-native"
+    with pytest.raises(ValueError, match="require surface confirmation"):
+        compile_plan(args)
+    args.surface_confirmation = True
+    args.surface_candidate_pool = "weak"
+    baseline = compile_plan(args)
+    args.surface_candidate_pool = "extended-native"
+    changed = compile_plan(args)
+    for before, after in zip(baseline["pipeline"]["stages"], changed["pipeline"]["stages"], strict=True):
+        if before["id"] == "confirmation_finish":
+            assert after["command"] == before["command"] + ["--candidate-pool", "extended-native"]
+        else:
+            assert before == after
+    assert changed["quality_profile"]["surface_confirmation"]["candidate_pool"] == "extended-native"
+    args.surface_candidate_pool = "unknown"
+    with pytest.raises(ValueError, match="unknown surface candidate"):
+        compile_plan(args)

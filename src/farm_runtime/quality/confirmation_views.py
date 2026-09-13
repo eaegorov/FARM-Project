@@ -1053,6 +1053,7 @@ def finish(args):
         args.output / "candidates.json",
         args.output / "confirmation",
         current_bank=current_bank,
+        candidate_pool=getattr(args, "candidate_pool", "weak"),
     )
     export(
         args.catalog,
@@ -1081,6 +1082,7 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--settings", type=Path)
     parser.add_argument("--view-budget", type=int, default=16)
+    parser.add_argument("--candidate-pool", choices=("weak", "extended-native"), default="weak")
     parser.add_argument("--alternatives", type=int, default=16)
     for name in ["model-root", "checkpoint", "vocabulary"]:
         parser.add_argument("--" + name, type=Path)

@@ -904,6 +904,11 @@ def compile_plan(args):
         raise ValueError("surface confirmation flag must be boolean")
     confirm_surface = confirm_surface or confirmation_settings is not None
     confirmation_views = getattr(args, "confirmation_views", 16)
+    surface_candidate_pool = getattr(args, "surface_candidate_pool", "weak")
+    if surface_candidate_pool not in {"weak", "extended-native"}:
+        raise ValueError("unknown surface candidate pool")
+    if surface_candidate_pool != "weak" and not confirm_surface:
+        raise ValueError("extended native candidates require surface confirmation")
     if confirm_surface:
         if detector != "yoloe" or checkpoint is None or whole_objects:
             raise ValueError("surface confirmation requires explicit text YOLOE and preserved identities")
@@ -1719,7 +1724,8 @@ def compile_plan(args):
               "--vocabulary", f"{q}/vocabulary/vocabulary.txt", "--confidence", confidence, *up_args]),
             ("match", "matching.json", "geometry", []),
             ("lift", "native/manifest.json", "geometry", []),
-            ("finish", "catalog/catalog.json", "geometry", []),
+            ("finish", "catalog/catalog.json", "geometry",
+             ["--candidate-pool", surface_candidate_pool] if surface_candidate_pool != "weak" else []),
         ]
         prior_output = None
         for phase, artifact, runtime, extras in phases:
@@ -1788,7 +1794,7 @@ def compile_plan(args):
             catalog_observations=dict(enabled=catalog_observations, original_memberships_preserved=True),
             label_refinement=label_refinement,
             final_geometry=dict(enabled=final_geometry, membership_preserved=True),
-            surface_confirmation=dict(enabled=confirm_surface,
+            surface_confirmation=dict(enabled=confirm_surface, candidate_pool=surface_candidate_pool,
                 views=confirmation_views if confirm_surface else 0,
                 settings=str(confirmation_settings) if confirmation_settings else None),
             camera_policy=camera_policy,
@@ -1928,6 +1934,8 @@ def main(argv=None):
     q.add_argument("--confirmation-settings", type=Path,
                    help="Opt in to bounded surface confirmation using the original scene preparation settings")
     q.add_argument("--confirmation-views", type=int, default=16)
+    q.add_argument("--surface-candidate-pool", choices=("weak", "extended-native"), default="weak",
+                   help="Choose proposals admitted to unchanged surface confirmation gates")
     q.add_argument("--runtimes", type=Path)
     q.add_argument("--scene-id", required=True)
     q.add_argument(
