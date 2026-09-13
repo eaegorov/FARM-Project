@@ -64,6 +64,40 @@ def prompt_variants(probability):
     ]
 
 
+def prompt_consistency(mask, variant):
+    """Check point prompts on the original crop grid, before any 3D transfer.
+
+    Points use (x, y) pixels; sample the nearest pixel (half up). Agreement is
+    necessary for a prompted proposal, but does not establish object quality.
+    The box is not a hard clipping mask and is deliberately not checked here.
+    """
+    mask = np.asarray(mask)
+    points = np.asarray(variant["points"], dtype=np.float64)
+    labels = np.asarray(variant["labels"])
+    if mask.ndim != 2 or mask.dtype != np.bool_ or not all(mask.shape):
+        raise ValueError("nonempty boolean crop mask required")
+    if points.size == 0 and points.shape == (0,):
+        points = points.reshape(0, 2)
+    if (
+        points.ndim != 2
+        or points.shape[1] != 2
+        or labels.shape != (len(points),)
+        or not np.isfinite(points).all()
+        or not np.isin(labels, [0, 1]).all()
+    ):
+        raise ValueError("finite XY points and matching binary labels required")
+    h, w = mask.shape
+    if (points < 0).any() or (points >= [w, h]).any():
+        raise ValueError("point outside original crop")
+    xy = np.minimum(np.floor(points + 0.5).astype(np.int64), [w - 1, h - 1])
+    violated = np.flatnonzero(mask[xy[:, 1], xy[:, 0]] != labels.astype(bool))
+    return dict(
+        prompt_consistent=not len(violated),
+        prompt_point_count=len(points),
+        prompt_violations=violated.tolist(),
+    )
+
+
 class CachedSAMRefiner:
     def __init__(self, model_path):
         import torch
@@ -111,11 +145,13 @@ class CachedSAMRefiner:
                 )[0][0]
                 scores = outputs.iou_scores[0, 0].float().cpu().numpy()
                 for index in np.argsort(-scores):
+                    array = logits[int(index)].float().cpu().numpy()
                     results.append(
                         dict(
                             variant=variant["name"],
                             predicted_iou=float(scores[index]),
-                            logits=logits[int(index)].float().cpu().numpy(),
+                            logits=array,
+                            **prompt_consistency(array > 0, variant),
                         )
                     )
         return results
@@ -160,6 +196,8 @@ def select_mask_proposal(row, arrays, review_choice=None, reviewed=False):
         if review_choice <= 0:
             return None, "review_preserve_original"
         selected = shown[review_choice]
+        if not selected.get("prompt_consistent", True):
+            return None, "review_failed_prompt_guard"
         if not selected["geometry_eligible"]:
             return None, "review_failed_core_guard"
         return selected["key"], "bounded_vlm_with_core_guard"
@@ -174,7 +212,10 @@ def select_mask_proposal(row, arrays, review_choice=None, reviewed=False):
             c for c in candidates if c.get("abstention") != "no_concept_instance"
         ]
     if len(candidates) < (2 if concept else 3) or not all(
-        c["geometry_eligible"] and consensus_score_passes(c) for c in candidates
+        c["geometry_eligible"]
+        and c.get("prompt_consistent", True)
+        and consensus_score_passes(c)
+        for c in candidates
     ):
         return None, "proposal_disagreement_or_low_score"
     minimum_iou = min(

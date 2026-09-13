@@ -425,6 +425,8 @@ def main(argv=None):
             sam_seconds += time.monotonic() - start
         arrays, detections, _ = packed.setdefault(name, ({}, [], obs))
         for candidate in candidates:
+            if not candidate.get("prompt_consistent", True):
+                continue
             tile = restore_crop_logits(candidate["logits"], record["turns"], window)
             key = f"mask_{len(detections):04d}"
             arrays[key] = tile
@@ -450,6 +452,9 @@ def main(argv=None):
                 source_crop=record["crop"],
                 source_image=record["source_image"],
                 source_mask=describe_file(diagram_path),
+                prompt_rejected_candidates=sum(
+                    not c.get("prompt_consistent", True) for c in candidates
+                ),
                 **context,
                 selected_detection=request["selected_detection"],
                 **({"ambiguous_seed": True} if request.get("ambiguous_seed") else {}),

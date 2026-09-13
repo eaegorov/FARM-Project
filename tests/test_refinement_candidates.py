@@ -284,3 +284,46 @@ def test_absent_concept_is_unknown_but_real_bad_mask_still_vetoes():
     del candidates[1]["abstention"]
     # Two agreeing masks do not excuse a third detected mask with bad core.
     assert select_mask_proposal(row, arrays)[0] is None
+
+
+def test_point_guard_uses_xy_crop_pixels_and_reports_each_violation():
+    from farm_runtime.segmentation_refinement import prompt_consistency
+
+    mask = np.zeros((7, 11), bool)
+    mask[2, 8] = True
+    # Asymmetric grid detects accidental XY reversal; integer and fractional
+    # points follow the same pixel convention as the unrotated output mask.
+    variant = dict(points=[[8, 2], [8.5, 2], [1, 5]], labels=[1, 0, 1])
+    result = prompt_consistency(mask, variant)
+    assert result == dict(
+        prompt_consistent=False, prompt_point_count=3, prompt_violations=[2]
+    )
+    assert prompt_consistency(mask, dict(points=[], labels=[]))["prompt_consistent"]
+
+
+@pytest.mark.parametrize(
+    "points,labels",
+    [([[11, 1]], [1]), ([[1, -1]], [0]), ([[np.nan, 1]], [1]),
+     ([[1, 1]], []), ([[1, 1]], [2])],
+)
+def test_invalid_point_prompts_cannot_be_silently_ignored(points, labels):
+    from farm_runtime.segmentation_refinement import prompt_consistency
+
+    with pytest.raises(ValueError):
+        prompt_consistency(np.zeros((7, 11), bool), dict(points=points, labels=labels))
+
+
+def test_review_and_consensus_cannot_override_a_violated_point():
+    row = dict(display_candidates=[dict(key="baseline")] + [
+        dict(key=f"c{i}", geometry_eligible=True, predicted_iou=0.99,
+             prompt_consistent=i != 1)
+        for i in range(3)
+    ])
+    arrays = {f"c{i}": np.ones((20, 20), bool) for i in range(3)}
+    # Even perfect agreement between masks and a high model score cannot
+    # substitute for satisfying the actual positive/negative request.
+    assert select_mask_proposal(row, arrays)[0] is None
+    assert select_mask_proposal(row, arrays, 2, True) == (
+        None, "review_failed_prompt_guard"
+    )
+    assert select_mask_proposal(row, arrays, 1, True)[0] == "c0"

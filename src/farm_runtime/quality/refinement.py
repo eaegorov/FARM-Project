@@ -412,7 +412,11 @@ def sam(args):
                 key=f"candidate_{rank}",
                 core_coverage=coverage,
                 area_ratio=ratio,
-                geometry_eligible=bool(coverage >= 0.9 and 0.3 <= ratio <= 3.0),
+                geometry_eligible=bool(
+                    coverage >= 0.9
+                    and 0.3 <= ratio <= 3.0
+                    and candidate.get("prompt_consistent", True)
+                ),
             )
             candidate["soft_logit_key"] = candidate["key"] + "_logits"
             arrays[candidate["soft_logit_key"]] = logits.astype(np.float16)

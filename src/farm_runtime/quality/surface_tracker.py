@@ -233,6 +233,8 @@ def main(argv=None):
         visual = args.output / "visuals" / f"{stem}.jpg"
         canvas.save(visual, quality=92)
         for candidate in candidates:
+            if not candidate.get("prompt_consistent", True):
+                continue
             tile = restore_crop_logits(
                 candidate["logits"], packet["turns"], packet["crop_grid_xyxy"]
             )
@@ -260,6 +262,9 @@ def main(argv=None):
                 visual=describe_file(visual),
                 prompts=variants,
                 candidates=len(candidates),
+                prompt_rejected_candidates=sum(
+                    not c.get("prompt_consistent", True) for c in candidates
+                ),
                 seconds=elapsed,
                 encoder_calls=1,
             )
