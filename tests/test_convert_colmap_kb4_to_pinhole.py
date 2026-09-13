@@ -4,6 +4,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -16,6 +17,8 @@ from convert_colmap_kb4_to_pinhole import (  # noqa: E402
     RegisteredImage,
     ViewSpec,
     build_virtual_geometry,
+    unproject_kb4_observations,
+    _validate_geometry,
     build_kb4_remap,
     camera_center,
     main,
@@ -230,7 +233,7 @@ def test_virtual_geometry_keeps_full_colmap_continuous_image_domain():
         tvec=np.zeros(3, dtype=np.float64),
         camera_id=1,
         name="00/000001.png",
-        xys=np.zeros((4, 2), dtype=np.float64),
+        xys=np.column_stack((2.0 + np.arctan(points.xyz[:, 0]), np.full(4, 2.0))),
         point3d_ids=point_ids,
     )
     model = ColmapModel(
@@ -282,7 +285,10 @@ def test_end_to_end_writes_standard_text_and_binary_and_is_idempotent(tmp_path):
     assert manifest["status"] == "complete"
     assert manifest["geometry"]["virtual_images"] == 20
     assert manifest["geometry"]["retained_points3D"] == 3
-    assert manifest["geometry_validation"]["reprojection_max_px"] < 1e-9
+    # Source observations deliberately differ from ideal 3D projections.
+    assert manifest["geometry_validation"]["reprojection_max_px"] > 0.1
+    assert manifest["geometry_validation"]["source_observation_roundtrip_max_px"] < 1e-8
+    assert manifest["geometry"]["observation_coordinates"] == "transformed_source_keypoints"
     assert (output / "conversion_qc_contact_sheet.jpg").is_file()
     for fmt in ("text", "binary"):
         reconstructed = read_colmap_model(output / "sparse" / "0", fmt)
@@ -305,3 +311,66 @@ def test_preflight_fails_closed_on_incomplete_two_lens_rig(tmp_path):
         "--require-complete-rig", "--preflight-only", "--width", "32", "--height", "32",
     ]) == 2
     assert not output.exists()
+
+
+def test_unproject_preserves_measured_offsets_and_rays_past_ninety_degrees():
+    camera = Camera(1, "KANNALABRANDT4", 400, 400,
+                    np.array([100, 100, 200, 200, 0, 0, 0, 0], dtype=float))
+    # With zero coefficients, the equidistant model maps radius directly to
+    # angle. The second measured ray points behind the original camera plane.
+    angles = np.array([0.1, np.deg2rad(95)])
+    rays, valid = unproject_kb4_observations(camera, np.column_stack((200 + 100*angles, [200, 200])))
+    assert valid.tolist() == [True, True]
+    assert np.allclose(rays, np.column_stack((np.sin(angles), [0, 0], np.cos(angles))), atol=1e-12)
+    assert rays[1, 2] < 0
+    _, invalid = unproject_kb4_observations(camera, np.array([[np.nan, 200], [500, 200]]))
+    assert not invalid.any()
+    empty, valid = unproject_kb4_observations(camera, np.empty((0, 2)))
+    assert empty.shape == (0, 3) and valid.shape == (0,)
+
+
+def test_virtual_observations_keep_source_residual_and_do_not_follow_changed_3d():
+    camera = Camera(1, "KANNALABRANDT4", 400, 400,
+                    np.array([100, 100, 200, 200, 0, 0, 0, 0], dtype=float))
+    source = RegisteredImage(1, np.array([1., 0, 0, 0]), np.zeros(3), 1,
+                             "00/000001.png", np.array([[210., 200.]]), np.array([10]))
+    points = PointTable(np.array([10]), np.array([[0., 0, 3.]]), np.zeros((1, 3), np.uint8), np.array([1.]))
+    model = ColmapModel({1: camera}, {1: source}, points, "text", ())
+    views = [ViewSpec("center", 0, 0)]
+    intrinsics = np.array([[100., 0, 200], [0, 100, 200], [0, 0, 1]])
+    names = {(1, "center"): "cam00_000001_center.png"}
+    images, tracks, _ = build_virtual_geometry(model, views, intrinsics, 400, 400, names, 1)
+    assert np.allclose(images[0].xys, [[200 + 100*np.tan(.1), 200]])
+    validation = _validate_geometry(model, images, views, intrinsics, tracks, 10)
+    assert validation["reprojection_max_px"] > 10
+    assert validation["source_observation_roundtrip_max_px"] < 1e-8
+    preserved = images[0].xys.copy()
+    images[0].xys[:] = [200., 200.]  # Fabricated exact projection must fail validation.
+    with pytest.raises(RuntimeError, match="source_observation_roundtrip"):
+        _validate_geometry(model, images, views, intrinsics, tracks, 10)
+    images[0].xys[:] = preserved
+    # A different point position cannot alter what the source photograph measured.
+    points.xyz[0] = [1., 0, 3.]
+    changed, _, _ = build_virtual_geometry(model, views, intrinsics, 400, 400, names, 1)
+    assert np.array_equal(changed[0].xys, images[0].xys)
+    assert np.array_equal(changed[0].qvec, images[0].qvec)
+    assert np.array_equal(changed[0].tvec, images[0].tvec)
+
+
+def test_resizing_source_images_preserves_normalized_observations(tmp_path):
+    sparse, images = _write_synthetic_source(tmp_path / "source")
+    original = tmp_path / "original"
+    smaller = tmp_path / "smaller"
+    args = ["--input-model", str(sparse), "--input-images", str(images),
+            "--width", "32", "--height", "32", "--fov-x-deg", "70", "--fov-y-deg", "70",
+            "--side-angle-deg", "25", "--min-valid-map-ratio", ".95", "--workers", "1"]
+    assert main(args + ["--output", str(original)]) == 0
+    for path in images.rglob("*.png"):
+        image = cv2.imread(str(path))
+        assert cv2.imwrite(str(path), cv2.resize(image, (32, 32)))
+    assert main(args + ["--output", str(smaller), "--scale-intrinsics-to-images"]) == 0
+    a = read_colmap_model(original / "sparse/0", "binary")
+    b = read_colmap_model(smaller / "sparse/0", "binary")
+    for image_id, source in a.images.items():
+        assert np.array_equal(source.point3d_ids, b.images[image_id].point3d_ids)
+        assert np.allclose(source.xys, b.images[image_id].xys, atol=1e-9)

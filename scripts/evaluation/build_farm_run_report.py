@@ -459,7 +459,9 @@ COLMAP↔3DGS gate: robust bbox IoU **{alignment.get('robust_bbox_iou', 'н/д')
 | Virtual views / lens | {len((conversion.get('config') or {}).get('views', [])) or 'н/д'} |
 | Pinhole resolution | {(conversion.get('config') or {}).get('width', 'н/д')}×{(conversion.get('config') or {}).get('height', 'н/д')} |
 | Конвертация | {human_duration(conversion.get('runtime_seconds'))} |
-| Geometry reprojection max | {(conversion.get('geometry_validation') or {}).get('reprojection_max_px', 'н/д')} px |
+| Координаты COLMAP-наблюдений | {(conversion.get('geometry') or {}).get('observation_coordinates', 'legacy: проекции 3D-точек, не измеренные координаты') if conversion else 'н/д'} |
+| Обратный перенос измеренных координат: максимальная ошибка | {(conversion.get('geometry_validation') or {}).get('source_observation_roundtrip_max_px', 'не измерялась')} px |
+| Проекция 3D-точек: максимальное расхождение с координатами наблюдений | {(conversion.get('geometry_validation') or {}).get('reprojection_max_px', 'н/д')} px |
 | Naming collisions | {conversion.get('naming_collisions', 'н/д')} |
 
 Конвертация — отдельный подготовительный шаг и не включена в wall time 17 стадий FARM. Manifest: `{(pinhole_root / 'conversion_manifest.json') if pinhole_root else 'не найден'}`.

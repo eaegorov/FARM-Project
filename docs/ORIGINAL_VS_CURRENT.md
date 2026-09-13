@@ -132,3 +132,24 @@ Budget увеличен до 48 объектов, шести видов и 288 �
 3. Acceptance и интерпретация качества: [QUALITY.md](QUALITY.md).
 4. CLI, стадии и артефакты: [REFERENCE.md](REFERENCE.md).
 
+
+
+### Measured observations in converted COLMAP models
+
+KB4 conversion 1.1.0 preserves registered source keypoints by unprojecting the
+measured fisheye pixel and rotating its ray into each virtual camera. Earlier
+versions generated virtual observations from the reconstructed XYZ instead;
+their near-zero reprojection residual checked the conversion algebra and could
+not establish image correspondence accuracy. Existing datasets are not rewritten.
+
+New conversion manifests record `observation_coordinates: transformed_source_keypoints`.
+`source_observation_roundtrip_max_px` validates the coordinate transform, whereas
+`reprojection_*_px` reports the remaining source reconstruction error. Camera poses,
+RGB remapping and Gaussian indices are not changed by this correction. Explicitly
+resized input images also scale their measured keypoints with their intrinsics.
+The converter version participates in cache identity, so an old completed dataset
+cannot silently satisfy a request for the new conversion.
+
+This repairs observation provenance. Object mask accuracy still requires its own
+image and 3D evaluation; neither the round-trip residual nor passing conversion
+tests certifies segmentation quality.

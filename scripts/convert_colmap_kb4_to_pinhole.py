@@ -37,7 +37,7 @@ from PIL import Image as PILImage
 from tqdm import tqdm
 
 
-TOOL_VERSION = "1.0.1"
+TOOL_VERSION = "1.1.0"
 MANIFEST_SCHEMA = "farm.kb4-to-pinhole.v1"
 SUPPORTED_FISHEYE_MODELS = {"KANNALABRANDT4", "OPENCV_FISHEYE"}
 
@@ -527,6 +527,46 @@ def kb4_conservative_half_fov(camera: Camera) -> float:
     return theta
 
 
+def unproject_kb4_observations(camera: Camera, xys: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Preserve measured COLMAP pixels as rays, including rays past 90 degrees.
+
+    The usable angular domain matches the RGB remap. Deriving these rays from
+    reconstructed points instead would erase the measured reprojection errors.
+    """
+    xy = np.asarray(xys, dtype=np.float64).reshape(-1, 2)
+    fx, fy, cx, cy, k1, k2, k3, k4 = camera.kb4_params()
+    if not np.all(np.isfinite(camera.params)) or fx <= 0.0 or fy <= 0.0:
+        raise ValueError(f"camera {camera.camera_id}: invalid KB4 calibration")
+    limit = kb4_conservative_half_fov(camera)
+    sample2 = np.linspace(0.0, limit, 65) ** 2
+    derivative = 1 + 3*k1*sample2 + 5*k2*sample2**2 + 7*k3*sample2**3 + 9*k4*sample2**4
+    if np.any(derivative <= 0):
+        raise ValueError(f"camera {camera.camera_id}: non-monotone usable KB4 domain")
+    normalized = (xy - [cx, cy]) / [fx, fy]
+    radius = np.linalg.norm(normalized, axis=1)
+    limit2 = limit * limit
+    radius_limit = limit * (1 + k1*limit2 + k2*limit2**2 + k3*limit2**3 + k4*limit2**4)
+    valid = (
+        np.all(np.isfinite(xy), axis=1) & (xy[:, 0] >= 0) & (xy[:, 0] < camera.width)
+        & (xy[:, 1] >= 0) & (xy[:, 1] < camera.height) & (radius <= radius_limit + 1e-12)
+    )
+    target = np.where(valid, radius, 0.0)
+    lower, upper = np.zeros_like(target), np.full_like(target, limit)
+    # A bracket prevents branch flips at the fisheye rim. This also handles
+    # usable rays beyond 90 degrees, where pinhole undistortion is unsuitable.
+    for _ in range(48):
+        theta = (lower + upper) * 0.5
+        t2 = theta * theta
+        value = theta * (1 + k1*t2 + k2*t2**2 + k3*t2**3 + k4*t2**4)
+        below = value < target
+        lower, upper = np.where(below, theta, lower), np.where(below, upper, theta)
+    theta = (lower + upper) * 0.5
+    factor = np.divide(np.sin(theta), radius, out=np.ones_like(radius), where=radius > 1e-12)
+    rays = np.column_stack((normalized * factor[:, None], np.cos(theta)))
+    rays[~valid] = np.nan
+    return rays, valid
+
+
 def build_kb4_remap(camera: Camera, intrinsics: np.ndarray, width: int, height: int,
                     view: ViewSpec) -> Tuple[np.ndarray, np.ndarray, Dict[str, float]]:
     fx, fy, cx, cy, k1, k2, k3, k4 = camera.kb4_params()
@@ -770,13 +810,16 @@ def build_virtual_geometry(model: ColmapModel, views: Sequence[ViewSpec], intrin
     output: List[VirtualImage] = []
     rotations = [(view, virtual_rotation(view)) for view in views]
     next_image_id = 1
-    for source_id in tqdm(sorted(model.images), desc="virtual poses + sparse projections"):
+    for source_id in tqdm(sorted(model.images), desc="virtual poses + measured observations"):
         source = model.images[source_id]
-        valid_pids = np.unique(source.point3d_ids[source.point3d_ids >= 0])
+        registered = np.flatnonzero(source.point3d_ids >= 0)
+        valid_pids, first = np.unique(source.point3d_ids[registered], return_index=True)
         if valid_pids.size:
             source_indices = np.asarray([pid_to_index[int(pid)] for pid in valid_pids], dtype=np.int64)
-            world = model.points.xyz[source_indices]
-            points_fish = world @ qvec_to_rotmat(source.qvec).T + source.tvec.reshape(1, 3)
+            points_fish, valid = unproject_kb4_observations(
+                model.cameras[source.camera_id], source.xys[registered[first]]
+            )
+            source_indices, points_fish = source_indices[valid], points_fish[valid]
         else:
             source_indices = np.empty((0,), dtype=np.int64)
             points_fish = np.empty((0, 3), dtype=np.float64)
@@ -790,6 +833,9 @@ def build_virtual_geometry(model: ColmapModel, views: Sequence[ViewSpec], intrin
             v = np.full(z.shape, np.nan, dtype=np.float64)
             u[in_front] = intrinsics[0, 0] * points_virtual[in_front, 0] / z[in_front] + intrinsics[0, 2]
             v[in_front] = intrinsics[1, 1] * points_virtual[in_front, 1] / z[in_front] + intrinsics[1, 2]
+            for values, boundary in ((u, width), (v, height)):
+                values[np.isclose(values, 0.0, rtol=0.0, atol=1e-12)] = 0.0
+                values[np.isclose(values, boundary, rtol=0.0, atol=1e-12)] = float(boundary)
             # COLMAP coordinates span the continuous image domain [0, width)
             # x [0, height). Do not discard the right/bottom half-pixel strip
             # by limiting projected observations to the last pixel center.
@@ -837,6 +883,7 @@ def build_virtual_geometry(model: ColmapModel, views: Sequence[ViewSpec], intrin
         "retained_points3D": int(kept_point_indices.size),
         "output_observations": int(track_image_ids.size),
         "minimum_distinct_source_images": min_source_observations,
+        "observation_coordinates": "transformed_source_keypoints",
         "source_visibility_histogram": {
             str(int(value)): int(count) for value, count in zip(*np.unique(visibility_sources, return_counts=True))
         },
@@ -1063,8 +1110,9 @@ def remap_source_images(images_root: Path, output_root: Path, work_root: Path,
 def _validate_geometry(model: ColmapModel, virtual_images: Sequence[VirtualImage],
                        views: Sequence[ViewSpec], intrinsics: np.ndarray,
                        tracks: TrackTable, max_samples: int) -> Dict[str, object]:
-    max_center_error, max_rotation_error, max_reprojection_error = 0.0, 0.0, 0.0
-    sampled = 0
+    max_center_error, max_rotation_error, max_roundtrip_error = 0.0, 0.0, 0.0
+    reprojection_errors: List[np.ndarray] = []
+    sampled, nonfinite_reprojections, behind_camera = 0, 0, 0
     for ordinal, image in enumerate(virtual_images):
         source = model.images[image.source_image_id]
         view = views[ordinal % len(views)]
@@ -1077,24 +1125,56 @@ def _validate_geometry(model: ColmapModel, virtual_images: Sequence[VirtualImage
             continue
         take = min(image.point_indices.size, max(1, (max_samples - sampled) // max(1, len(virtual_images) - ordinal)))
         indices = np.linspace(0, image.point_indices.size - 1, take, dtype=np.int64)
+        measured = image.xys[indices]
+        rays = np.column_stack(((measured[:, 0] - intrinsics[0, 2]) / intrinsics[0, 0],
+                                (measured[:, 1] - intrinsics[1, 2]) / intrinsics[1, 1], np.ones(take)))
+        fish = rays @ virtual_rotation(view).T
+        rho = np.linalg.norm(fish[:, :2], axis=1)
+        theta = np.arctan2(rho, fish[:, 2])
+        fx, fy, cx, cy, k1, k2, k3, k4 = model.cameras[source.camera_id].kb4_params()
+        t2 = theta * theta
+        theta_d = theta * (1 + k1*t2 + k2*t2**2 + k3*t2**3 + k4*t2**4)
+        factor = np.divide(theta_d, rho, out=np.ones_like(rho), where=rho > 1e-12)
+        restored = fish[:, :2] * factor[:, None] * [fx, fy] + [cx, cy]
+        registered = np.flatnonzero(source.point3d_ids >= 0)
+        source_ids, first = np.unique(source.point3d_ids[registered], return_index=True)
+        wanted = model.points.ids[image.point_indices[indices]]
+        positions = np.searchsorted(source_ids, wanted)
+        if np.any(positions >= source_ids.size) or not np.array_equal(source_ids[positions], wanted):
+            raise RuntimeError("virtual observation lacks a measured source keypoint")
+        original = source.xys[registered[first[positions]]]
+        max_roundtrip_error = max(max_roundtrip_error, float(np.max(np.linalg.norm(restored - original, axis=1))))
         world = model.points.xyz[image.point_indices[indices]]
         camera = world @ qvec_to_rotmat(image.qvec).T + image.tvec.reshape(1, 3)
-        projected = np.column_stack((
-            intrinsics[0, 0] * camera[:, 0] / camera[:, 2] + intrinsics[0, 2],
-            intrinsics[1, 1] * camera[:, 1] / camera[:, 2] + intrinsics[1, 2],
-        ))
-        max_reprojection_error = max(max_reprojection_error, float(np.max(np.linalg.norm(projected - image.xys[indices], axis=1))))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            projected = np.column_stack((
+                intrinsics[0, 0] * camera[:, 0] / camera[:, 2] + intrinsics[0, 2],
+                intrinsics[1, 1] * camera[:, 1] / camera[:, 2] + intrinsics[1, 2],
+            ))
+        error = np.linalg.norm(projected - measured, axis=1)
+        reprojection_errors.append(error[np.isfinite(error)])
+        nonfinite_reprojections += int((~np.isfinite(error)).sum())
+        behind_camera += int((camera[:, 2] <= 0).sum())
         sampled += take
-    if max_center_error > 1e-8 or max_rotation_error > 1e-8 or max_reprojection_error > 1e-7:
+    if max_center_error > 1e-8 or max_rotation_error > 1e-8 or max_roundtrip_error > 1e-6:
         raise RuntimeError(
-            f"geometry validation failed: center={max_center_error}, rotation={max_rotation_error}, reprojection={max_reprojection_error}"
+            f"geometry validation failed: center={max_center_error}, rotation={max_rotation_error}, "
+            f"source_observation_roundtrip={max_roundtrip_error}"
         )
     if sum(image.point_indices.size for image in virtual_images) != tracks.image_ids.size:
         raise RuntimeError("image observation count does not match points3D track count")
+    errors = np.concatenate(reprojection_errors) if reprojection_errors else np.empty(0)
     return {
         "camera_center_max_abs_m": max_center_error,
         "rotation_matrix_max_abs": max_rotation_error,
-        "reprojection_max_px": max_reprojection_error,
+        "observation_coordinates": "transformed_source_keypoints",
+        "source_observation_roundtrip_max_px": max_roundtrip_error,
+        # This is input SfM uncertainty, not an exact-conversion acceptance test.
+        "reprojection_max_px": float(errors.max()) if errors.size else None,
+        "reprojection_median_px": float(np.median(errors)) if errors.size else None,
+        "reprojection_p90_px": float(np.quantile(errors, 0.9)) if errors.size else None,
+        "reprojection_nonfinite": nonfinite_reprojections,
+        "reprojection_points_behind_camera": behind_camera,
         "reprojection_samples": sampled,
         "track_observation_count_consistent": True,
     }
@@ -1228,7 +1308,16 @@ def _main_impl(args: argparse.Namespace) -> int:
         input_images or Path("."), model.images, model.cameras,
         args.scale_intrinsics_to_images, args.sparse_only,
     )
-    model = dataclasses.replace(model, cameras=adjusted_cameras)
+    adjusted_images = {}
+    for image_id, image in model.images.items():
+        original = model.cameras[image.camera_id]
+        adjusted = adjusted_cameras[image.camera_id]
+        scale = np.asarray([adjusted.width / original.width, adjusted.height / original.height])
+        adjusted_images[image_id] = (
+            image if np.array_equal(scale, [1.0, 1.0])
+            else dataclasses.replace(image, xys=image.xys * scale)
+        )
+    model = dataclasses.replace(model, cameras=adjusted_cameras, images=adjusted_images)
     rig = _rig_summary(model.images, args.require_complete_rig)
     labels = infer_camera_labels(model.images, _parse_camera_labels(args.camera_label))
     names, naming_collisions = build_output_names(model.images, views, labels, args.image_format)
@@ -1253,6 +1342,7 @@ def _main_impl(args: argparse.Namespace) -> int:
     }
     config = {
         "tool_version": TOOL_VERSION, "source_model_files": source_files,
+        "observation_coordinates": "transformed_source_keypoints",
         "source_image_inventory": image_probe,
         "views": [dataclasses.asdict(view) for view in views],
         "width": args.width, "height": args.height,
