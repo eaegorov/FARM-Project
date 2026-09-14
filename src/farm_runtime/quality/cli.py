@@ -5,6 +5,7 @@ import importlib
 import sys
 
 ACTIONS = {
+    "viewer": "viewer",
     "scene-profile": "scene_profile",
     "scene-catalog": "scene_catalog",
     "final-geometry": "final_geometry",
