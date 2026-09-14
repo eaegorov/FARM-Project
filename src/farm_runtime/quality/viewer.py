@@ -11,11 +11,13 @@ import time
 
 import numpy as np
 from PIL import Image
-from scipy.spatial.transform import Rotation
 
 from farm_runtime import unified_viewer as ui
 from farm_runtime.instance_bank import filter_instance_bank
 from farm_runtime.quality.final_geometry import resolve_catalog_file
+from farm_runtime.quality.viewer_geometry import (
+    CatalogPhotographs, SELECTED_COLOR, box_segments, pick_box_edge, gaussian_display_buffer,
+)
 
 
 def digest(path):
@@ -79,6 +81,8 @@ class QualityScene:
                 raise ValueError("Mask bank contains an unlisted nonempty object")
         self._preview = None
         self._splats = {}
+        self._instance_colors = {}
+        self.photographs = CatalogPhotographs(cat, self.path)
 
     def indices(self, oid):
         pos = self.positions.get(int(oid))
@@ -114,6 +118,16 @@ class QualityScene:
                 self.table, meters_per_scene_unit=self.scale, source_indices=ids)
         return self._splats[key]
 
+    def instance_colors(self, oid):
+        key = int(oid) if oid is not None else None
+        if key not in self._instance_colors:
+            selected = [key] if key is not None else list(self.objects)
+            self._instance_colors[key] = np.concatenate([
+                np.tile(np.asarray(ui._instance_color(i), np.float32) / 255,
+                        (len(self.indices(i)), 1)) for i in selected
+            ])
+        return self._instance_colors[key]
+
     def summary(self):
         return dict(scene=self.scene_id, catalog=str(self.path), catalog_sha256=self.sha256,
                     mask_bank=str(self.bank_path), mask_bank_sha256=self.bank_sha256,
@@ -128,6 +142,9 @@ class QualityViewer:
     def __init__(self, scenes, host, port, initial_scene=None):
         import viser
         self.server, self._neutral_resources = ui._create_neutral_server(viser, host=host, port=port)
+        self.server.gui.configure_theme(control_layout="floating", control_width="large",
+                                        show_logo=False, show_share_button=False)
+        self.server.scene.set_background_image(np.zeros((2, 2, 3), np.uint8), format="png")
         self.scenes = {s.scene_id: s for s in scenes}
         self.scene_id = initial_scene or next(iter(self.scenes))
         if self.scene_id not in self.scenes:
@@ -135,6 +152,7 @@ class QualityViewer:
         self.selected = None
         self.handles = []
         self.mask_handle = None
+        self.point_handle = None
         self.lock = threading.RLock()
         self.updating = False
         with self.server.gui.add_folder("Scene", expand_by_default=True):
@@ -144,6 +162,7 @@ class QualityViewer:
             self.summary_text = self.server.gui.add_markdown("")
         with self.server.gui.add_folder("Objects", expand_by_default=True):
             self.object_choice = self.server.gui.add_dropdown("Object", options=("All objects",))
+            self.heading = self.server.gui.add_markdown("## All objects")
             self.details = self.server.gui.add_markdown("Select an object or click its box.")
         with self.server.gui.add_folder("Layers", expand_by_default=True):
             self.context = self.server.gui.add_checkbox("Scene context", initial_value=True)
@@ -151,17 +170,26 @@ class QualityViewer:
             self.masks = self.server.gui.add_checkbox("3D lifting masks", initial_value=False)
             self.mode = self.server.gui.add_dropdown("Mask display", options=("Gaussians", "Points"),
                                                     initial_value="Gaussians")
+            self.coloring = self.server.gui.add_dropdown(
+                "Object colors", options=("Natural", "Instances"), initial_value="Natural")
             self.isolate = self.server.gui.add_checkbox("Isolate selected mask", initial_value=True)
             self.size = self.server.gui.add_slider("Point size", min=0.002, max=0.025, step=0.001,
                                                    initial_value=0.006)
         with self.server.gui.add_folder("Camera", expand_by_default=True):
             self.overview = self.server.gui.add_button("Scene overview")
             self.focus = self.server.gui.add_button("Focus selected object")
-            self.server.gui.add_markdown("Left drag: orbit · right drag: pan · wheel: zoom.")
+            self.angles = self.server.gui.add_button_group("Object view", options=("Front", "Side", "Back", "Top"))
+            self.server.gui.add_markdown("Left drag: orbit · right drag: pan · wheel: zoom. Click a box edge to select.")
         with self.server.gui.add_folder("Source photographs", expand_by_default=False):
             self.photos = self.server.gui.add_image(np.zeros((32, 64, 3), dtype=np.uint8),
                                                     label="Source photographs and 2D masks", format="jpeg")
             self.photo_note = self.server.gui.add_markdown("")
+        with self.server.gui.add_folder("3D box & viewpoints", expand_by_default=False):
+            self.photo_choice = self.server.gui.add_dropdown("Photograph", options=("Select an object",))
+            self.box_photo = self.server.gui.add_image(np.zeros((32, 64, 3), np.uint8),
+                                                      label="Photo and projected 3D box", format="jpeg")
+            self.photo_camera = self.server.gui.add_button("Use photo viewpoint")
+            self.server.gui.add_markdown("The cyan box is projected from the current 3D bounds. Hidden edges remain visible.")
         with self.server.gui.add_folder("About this result", expand_by_default=False):
             self.server.gui.add_markdown(
                 "Observed reconstruction bounds; physical dimensions are unverified. "
@@ -171,14 +199,18 @@ class QualityViewer:
         self.object_choice.on_update(self._select)
         for control in (self.context, self.boxes):
             control.on_update(self._visibility)
-        for control in (self.masks, self.mode, self.isolate, self.size):
+        for control in (self.masks, self.mode, self.isolate, self.size, self.coloring):
             control.on_update(self._draw_masks)
         self.overview.on_click(lambda _: self._camera())
         self.focus.on_click(lambda _: self._camera(self.selected))
+        self.angles.on_click(lambda event: self._camera(self.selected, angle=event.target.value))
+        self.photo_choice.on_update(self._photo)
+        self.photo_camera.on_click(self._photo_camera)
+        self.server.scene.on_click()(self._click_edge)
         self.server.on_client_connect(lambda event: self._camera(client=event))
         self._switch()
 
-    def _camera(self, oid=None, client=None):
+    def _camera(self, oid=None, client=None, angle=None):
         scene = self.scenes[self.scene_id]
         rows = [scene.objects[oid]] if oid in scene.objects else scene.objects.values()
         boxes = [r["observed_obb"] for r in rows if r.get("observed_obb")]
@@ -196,12 +228,18 @@ class QualityViewer:
         right /= np.linalg.norm(right)
         front = np.cross(right, scene.up)
         direction = right * 0.8 + front + scene.up * 0.45
+        if angle is not None:
+            direction = {"Front": front, "Back": -front, "Side": right, "Top": scene.up}[angle].copy()
         direction /= np.linalg.norm(direction)
+        position, camera_up = target + direction * distance, -front if angle == "Top" else scene.up
+        if oid is None and angle is None:
+            position, target, camera_up = ui.camera_presets(scene.preview()[0], scene.up)["overview"]
         clients = [client] if client is not None else self.server.get_clients().values()
         for current in clients:
-            current.camera.up_direction = scene.up
-            current.camera.position = target + direction * distance
+            current.camera.up_direction = camera_up
+            current.camera.position = position
             current.camera.look_at = target
+            current.camera.fov = np.deg2rad(50)
 
     def _switch(self, _=None):
         with self.lock:
@@ -215,25 +253,25 @@ class QualityViewer:
                 handle.remove()
             self.handles.clear()
             if self.mask_handle is not None:
-                self.mask_handle.remove()
-                self.mask_handle = None
+                self.mask_handle.visible = False
+            if self.point_handle is not None:
+                self.point_handle.visible = False
             xyz, rgb = scene.preview()
             self.context_handle = self.server.scene.add_point_cloud(
-                "/context", points=xyz, colors=rgb, point_size=0.009)
+                "/context", points=xyz, colors=rgb, point_size=0.003)
             self.handles.append(self.context_handle)
-            self.box_handles = []
+            self.box_handles = {}
+            self.segments = {}
             for oid, row in scene.objects.items():
                 box = row.get("observed_obb")
                 if not box:
                     continue
-                xyzw = Rotation.from_matrix(box["rotation_world_from_box"]).as_quat()
-                handle = self.server.scene.add_box(
-                    f"/objects/{oid}/box", dimensions=tuple(box["dimensions_m"]),
-                    position=tuple(box["center_m"]), wxyz=tuple(xyzw[[3, 0, 1, 2]]),
-                    color=ui._instance_color(oid), wireframe=True, opacity=0.8,
-                    side="double", cast_shadow=False, receive_shadow=False)
-                handle.on_click(lambda _, object_id=oid: self._pick(object_id))
-                self.box_handles.append(handle)
+                segments = box_segments(box)
+                self.segments[oid] = segments
+                handle = self.server.scene.add_line_segments(
+                    f"/objects/{oid}/box", points=segments,
+                    colors=ui._instance_color(oid), line_width=1.2)
+                self.box_handles[oid] = handle
                 self.handles.append(handle)
             self.options = {"All objects": None}
             for oid, row in scene.objects.items():
@@ -247,9 +285,11 @@ class QualityViewer:
             self.summary_text.content = (
                 f"**{scene.label}** · {stats['records']} catalog entries · "
                 f"{stats['nonempty_records']} with 3D masks")
-            self.details.content = "Select an object or click its box."
+            self.heading.content = "## All objects"
+            self.details.content = "Select an object or click a box edge."
             self.photos.visible = False
             self.photo_note.content = ""
+            self._set_photos(None)
             self._visibility()
             self._draw_masks()
             self._camera()
@@ -265,6 +305,7 @@ class QualityViewer:
             self.selected = self.options.get(self.object_choice.value)
             scene = self.scenes[self.scene_id]
             if self.selected is None:
+                self.heading.content = "## All objects"
                 self.details.content = "Showing all catalog objects."
                 self.photos.visible = False
                 self.photo_note.content = ""
@@ -273,12 +314,14 @@ class QualityViewer:
                 box = row.get("observed_obb")
                 size = (" × ".join(f"{x:.3f}" for x in box["dimensions_m"])
                         + " reconstruction units" if box else "No supported 3D bounds")
+                self.heading.content = f"## #{self.selected} · {ui._markdown_text(row.get('label', 'object'))}"
                 self.details.content = (
-                    f"**{ui._markdown_text(row.get('label', 'object'))}**\n\n"
                     f"{ui._markdown_text(row.get('caption', ''))}\n\n"
                     f"**Selected Gaussians:** {len(scene.indices(self.selected)):,}\n\n"
                     f"**Observed bounds:** {size}\n\n"
                     "Physical size and complete object coverage are unverified.")
+                if "observed_extent_tail_sensitive" in row.get("quality", {}).get("flags", []):
+                    self.details.content += "\n\n**Bounds need review:** sparse points strongly affect their extent."
                 pictures = []
                 for descriptor in row.get("appearance_evidence", {}).get("sheets", [])[:2]:
                     path = resolve_catalog_file(descriptor, scene.path)
@@ -300,21 +343,66 @@ class QualityViewer:
                 else:
                     self.photos.visible = False
                     self.photo_note.content = "No saved description views for this entry."
+            self._set_photos(scene.objects.get(self.selected))
+            self._visibility()
             self._draw_masks()
+
+    def _click_edge(self, event):
+        if not self.boxes.value:
+            return
+        with self.lock:
+            oid = pick_box_edge(self.segments, event.ray_origin, event.ray_direction)
+            if oid is not None:
+                self._pick(oid)
+
+    def _set_photos(self, row):
+        self.photo_options = self.scenes[self.scene_id].photographs.choices(row) if row else {}
+        self.updating = True
+        self.photo_choice.options = tuple(self.photo_options) or ("Select an object",)
+        self.photo_choice.value = self.photo_choice.options[0]
+        self.photo_choice.disabled = not bool(self.photo_options)
+        self.photo_camera.disabled = not bool(self.photo_options)
+        self.updating = False
+        self._photo()
+
+    def _photo(self, _=None):
+        with self.lock:
+            if self.updating:
+                return
+            image_id = self.photo_options.get(self.photo_choice.value)
+            self.box_photo.visible = image_id is not None
+            if image_id is not None and self.selected is not None:
+                scene = self.scenes[self.scene_id]
+                self.box_photo.image = scene.photographs.render(
+                    image_id, scene.objects[self.selected].get("observed_obb"))
+
+    def _photo_camera(self, _=None):
+        image_id = self.photo_options.get(self.photo_choice.value)
+        if image_id is None:
+            return
+        position, target, up, fov = self.scenes[self.scene_id].photographs.camera(image_id)
+        for client in self.server.get_clients().values():
+            client.camera.up_direction = up
+            client.camera.position = position
+            client.camera.look_at = target
+            client.camera.fov = float(fov)
 
     def _visibility(self, _=None):
         with self.lock:
             self.context_handle.visible = self.context.value
-            for handle in self.box_handles:
+            for oid, handle in self.box_handles.items():
                 handle.visible = self.boxes.value
+                handle.colors = np.tile(np.asarray(SELECTED_COLOR if oid == self.selected else ui._instance_color(oid), np.uint8), (12, 2, 1))
+                handle.line_width = 4.5 if oid == self.selected else 1.2
 
     def _draw_masks(self, _=None):
         with self.lock:
             if self.updating:
                 return
             if self.mask_handle is not None:
-                self.mask_handle.remove()
-                self.mask_handle = None
+                self.mask_handle.visible = False
+            if self.point_handle is not None:
+                self.point_handle.visible = False
             if not self.masks.value:
                 return
             scene = self.scenes[self.scene_id]
@@ -323,14 +411,24 @@ class QualityViewer:
             if arrays is None:
                 return
             centers, covariances, rgb, opacity = arrays
+            if self.coloring.value == "Instances":
+                rgb = scene.instance_colors(oid)
             if self.mode.value == "Gaussians":
-                self.mask_handle = self.server.scene.add_gaussian_splats(
-                    "/object_masks", centers=centers, covariances=covariances,
-                    rgbs=rgb, opacities=opacity)
+                with self.server.atomic():
+                    if self.mask_handle is None:
+                        self.mask_handle = self.server.scene.add_gaussian_splats(
+                            "/object_masks/gaussians", centers=np.zeros((4, 3), np.float32),
+                            covariances=np.tile(np.eye(3, dtype=np.float32)[None] * 1e-5, (4, 1, 1)),
+                            rgbs=np.zeros((4, 3), np.float32), opacities=np.zeros((4, 1), np.float32))
+                    self.mask_handle.buffer = gaussian_display_buffer(centers, covariances, rgb, opacity)
+                    self.mask_handle.visible = True
             else:
-                self.mask_handle = self.server.scene.add_point_cloud(
-                    "/object_masks", points=centers, colors=(rgb * 255).astype(np.uint8),
+                if self.point_handle is not None:
+                    self.point_handle.remove()
+                self.point_handle = self.server.scene.add_point_cloud(
+                    "/object_masks/points", points=centers, colors=(rgb * 255).astype(np.uint8),
                     point_size=self.size.value)
+
 
 
 def main(argv=None):
