@@ -9,6 +9,7 @@ ACTIONS = {
     "scene-profile": "scene_profile",
     "scene-catalog": "scene_catalog",
     "final-geometry": "final_geometry",
+    "clean-native-support": "support_cleanup",
     "scene-vocabulary": "scene_vocabulary",
     "concept-discovery": "concept_discovery",
     "complementary-discovery": "complementary_discovery",

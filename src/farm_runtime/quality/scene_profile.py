@@ -1763,6 +1763,20 @@ def compile_plan(args):
     final_geometry = getattr(args, "final_geometry", False)
     if type(final_geometry) is not bool:
         raise ValueError("final_geometry must be boolean")
+    clean_remote_support = getattr(args, "clean_remote_support", False)
+    if type(clean_remote_support) is not bool or (clean_remote_support and not final_geometry):
+        raise ValueError("clean remote support requires final geometry")
+    if clean_remote_support:
+        source_catalog, source_masks = artifacts["catalog"], artifacts["native_masks"]
+        prefix = f"{q}/support_cleanup"
+        add("support_cleanup", "clean-native-support", ["--catalog", source_catalog,
+            "--output", prefix], f"{prefix}/catalog.json",
+            [source_catalog, source_masks, args.ply], "geometry")
+        stages[-1]["outputs"].extend([f"{prefix}/object_masks.npz",
+            f"{prefix}/removed_masks.npz", f"{prefix}/support_review.json"])
+        artifacts.update(source_support_catalog=source_catalog,
+            support_cleanup=f"{prefix}/support_review.json",
+            catalog=f"{prefix}/catalog.json", native_masks=f"{prefix}/object_masks.npz")
     if final_geometry:
         prefix = f"{q}/final_geometry"
         source_catalog, source_masks = artifacts["catalog"], artifacts["native_masks"]
@@ -1794,6 +1808,7 @@ def compile_plan(args):
             catalog_observations=dict(enabled=catalog_observations, original_memberships_preserved=True),
             label_refinement=label_refinement,
             final_geometry=dict(enabled=final_geometry, membership_preserved=True),
+            support_cleanup=dict(enabled=clean_remote_support, removed_rows_saved=True),
             surface_confirmation=dict(enabled=confirm_surface, candidate_pool=surface_candidate_pool,
                 views=confirmation_views if confirm_surface else 0,
                 settings=str(confirmation_settings) if confirmation_settings else None),
@@ -1927,6 +1942,8 @@ def main(argv=None):
     q.add_argument("--explore-uncovered", action="store_true", help="Use spare adaptive budget for unseen camera directions and positions")
     q.add_argument("--target-timestamps", type=int, choices=(2, 3, 4),
                    help="Seek independent object confirmations within the adaptive view budget")
+    q.add_argument("--clean-remote-support", action="store_true",
+                   help="Remove small remote native islands before final geometry; save rejected rows separately")
     q.add_argument("--final-geometry", action="store_true",
                    help="Refit final observed box yaw after all membership decisions; preserve masks and labels")
     q.add_argument("--surface-confirmation", action="store_true",
