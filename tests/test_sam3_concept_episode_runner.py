@@ -9,7 +9,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/tracking/run_farm_sam3_concept_episode.py"
+SCRIPT = ROOT / "tools/legacy/tracking/run_farm_sam3_concept_episode.py"
 SPEC = importlib.util.spec_from_file_location("farm_sam3_episode_runner", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)

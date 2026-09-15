@@ -9,7 +9,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/tracking/materialize_farm_tracker_episodes.py"
+SCRIPT = ROOT / "tools/legacy/tracking/materialize_farm_tracker_episodes.py"
 SPEC = importlib.util.spec_from_file_location("materialize_tracker_episodes", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)

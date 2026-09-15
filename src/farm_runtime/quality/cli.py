@@ -10,6 +10,7 @@ ACTIONS = {
     "scene-catalog": "scene_catalog",
     "final-geometry": "final_geometry",
     "clean-native-support": "support_cleanup",
+    "audit-region-semantics": "region_semantics",
     "scene-vocabulary": "scene_vocabulary",
     "concept-discovery": "concept_discovery",
     "complementary-discovery": "complementary_discovery",

@@ -66,5 +66,12 @@ def test_cleanup_is_explicit_after_assembly_and_before_final_geometry(tmp_path):
     assert b['final_geometry']['needs']==['support_cleanup']
     assert '${run_dir}/quality/support_cleanup/catalog.json' in b['final_geometry']['fingerprint_inputs']
     assert len(b)==len(a)+1
+    args.region_semantics=True
+    with_regions=compile_plan(args)
+    stages={s['id']:s for s in with_regions['pipeline']['stages']}
+    assert stages['region_semantics']['needs']==['catalog_observations']
+    assert stages['support_cleanup']['needs']==['region_semantics']
+    assert stages['final_geometry']['needs']==['support_cleanup']
+    for name in b.keys()-{'support_cleanup'}:assert stages[name]==b[name]
     args.final_geometry=False
     with pytest.raises(ValueError,match='requires final'):compile_plan(args)

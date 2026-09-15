@@ -159,7 +159,7 @@ PYTHONPATH=src:. python3 -m farm_runtime.cli quality scene-profile plan \
 
 ```bash
 PYTHONPATH=src:. python3 -m farm_runtime.cli validate-plan --config /absolute/my_scene_quality.json
-PYTHONPATH=src:. python3 -m farm_runtime.cli run --config /absolute/my_scene_quality.json --run-id quality-v1
+PYTHONPATH=src:. python3 -m farm_runtime.cli run --config /absolute/my_scene_quality.json --run-id run-$(git rev-parse --short HEAD)_v1
 PYTHONPATH=src:. python3 -m farm_runtime.cli status --run /absolute/output/farm_pipeline/my_scene/runs/quality-v1
 ```
 
@@ -261,3 +261,13 @@ PYTHONPATH=src:. python3 -m farm_runtime.cli quality viewer \
 5. Подтвердить улучшения на ранее не использованной сцене и отдельно измерить весь путь от COLMAP/PLY. Масштаб проверять по независимому физическому измерению.
 
 Стратегический план: [plan_10_09_2026.md](../../../output/farm_pipeline/plan_10_09_2026.md). Оперативный статус и новые результаты имеют явные даты; предыдущие результаты не удаляются.
+
+## Проверка широких областей и фиксированный UI (15.09.2026)
+
+Новая опция `--region-semantics` добавляет перед `support_cleanup` проверку двух независимых фотографий крупных областей (не менее 15% изображения на каждом виде). Qwen получает только выбранные RGB-пиксели. Перенос в контекст разрешён только при двух согласованных уверенных ответах, где и роль, и название обозначают пол/грунт. Название «floor scrubber» или «cart floor» не подходит; одного ответа «building_surface» недостаточно.
+
+Исходные Gaussian, уверенности, временная поддержка и прежняя карточка сохраняются в `region_semantics/context_masks.npz` и `region_review.json`. Это исправление ложной записи каталога, а не обнаружение пропущенной тележки или восстановление её маски. Все остальные карточки сохраняются. Геометрическая плоскостность сама по себе не является основанием для исключения предмета.
+
+Новые run ID: **`run-{commit_id}_v{number}`**. Commit относится к исполняемому коду; `v1`, `v2` различают неизменяемые запуски одной версии. Внешним потребителям нужны ID, сцена, путь каталога и SHA256 из `research/current/CURRENT_RUNS.json`. Полный профиль и продолжение готового каталога всегда указываются отдельно.
+
+**Утверждённый UI: `ui-51b2f65_v1`.** Правило пользователя — интерфейс, боковую панель, поведение и зависимости менять только по его прямой команде. [Контракт UI](VIEWER_BASELINE.json), [правила проекта](../AGENTS.md). Новые каталоги подключаются независимо от интерфейса.

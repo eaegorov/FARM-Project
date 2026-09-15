@@ -22,14 +22,14 @@ from farm_runtime.gaussian_grouping_identity import preflight_identity_only
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_SPEC = importlib.util.spec_from_file_location(
     "run_farm_gaussian_grouping_identity_only",
-    ROOT / "scripts/grouping/run_farm_gaussian_grouping_identity_only.py",
+    ROOT / "tools/legacy/grouping/run_farm_gaussian_grouping_identity_only.py",
 )
 assert RUNNER_SPEC is not None and RUNNER_SPEC.loader is not None
 RUNNER = importlib.util.module_from_spec(RUNNER_SPEC)
 RUNNER_SPEC.loader.exec_module(RUNNER)
 BUILDER_SPEC = importlib.util.spec_from_file_location(
     "build_farm_gaussian_grouping_dataset",
-    ROOT / "scripts/grouping/build_farm_gaussian_grouping_dataset.py",
+    ROOT / "tools/legacy/grouping/build_farm_gaussian_grouping_dataset.py",
 )
 assert BUILDER_SPEC is not None and BUILDER_SPEC.loader is not None
 BUILDER = importlib.util.module_from_spec(BUILDER_SPEC)

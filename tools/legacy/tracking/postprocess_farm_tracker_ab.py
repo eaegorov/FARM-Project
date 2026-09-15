@@ -13,7 +13,7 @@ from __future__ import annotations
 # Allow direct execution from the source checkout.
 import sys as _entry_sys
 from pathlib import Path as _EntryPath
-_entry_root = _EntryPath(__file__).resolve().parents[2]
+_entry_root = _EntryPath(__file__).resolve().parents[3]
 _entry_sys.path[:0] = [str(_entry_root), str(_entry_root / "src")]
 
 import argparse
@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -353,7 +353,7 @@ def _signature_worker(job: SignatureJob, colmap_model: Path) -> dict[str, Any]:
     job.staged_report.parent.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable,
-        str(ROOT / "scripts/tracking/evaluate_farm_tracker_episode_3d.py"),
+        str(ROOT / "tools/legacy/tracking/evaluate_farm_tracker_episode_3d.py"),
         "--episode-json",
         str(job.episode.episode.episode_json),
         "--mask-dir",
@@ -476,7 +476,7 @@ def _association_command(
 ) -> list[str]:
     command = [
         sys.executable,
-        str(ROOT / "scripts/tracking/associate_farm_tracker_identities.py"),
+        str(ROOT / "tools/legacy/tracking/associate_farm_tracker_identities.py"),
     ]
     for path in signatures:
         command.extend(["--signature-report", str(path)])
@@ -840,10 +840,10 @@ def main(argv: list[str] | None = None) -> int:
                     "implementation_files": [
                         _file_provenance(Path(__file__).resolve()),
                         _file_provenance(
-                            ROOT / "scripts/tracking/evaluate_farm_tracker_episode_3d.py"
+                            ROOT / "tools/legacy/tracking/evaluate_farm_tracker_episode_3d.py"
                         ),
                         _file_provenance(
-                            ROOT / "scripts/tracking/associate_farm_tracker_identities.py"
+                            ROOT / "tools/legacy/tracking/associate_farm_tracker_identities.py"
                         ),
                         _file_provenance(
                             ROOT

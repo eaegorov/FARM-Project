@@ -485,7 +485,7 @@ def test_cli_writes_builder_compatible_contract(tmp_path: Path) -> None:
     output = tmp_path / "association.json"
     script = (
         Path(__file__).resolve().parents[1]
-        / "scripts/tracking/associate_farm_tracker_identities.py"
+        / "tools/legacy/tracking/associate_farm_tracker_identities.py"
     )
     command = [sys.executable, str(script)]
     for path in report_paths:
@@ -546,7 +546,7 @@ def test_cli_shadow_ablation_is_not_builder_compatible(tmp_path: Path) -> None:
     output = tmp_path / "shadow.json"
     script = (
         Path(__file__).resolve().parents[1]
-        / "scripts/tracking/associate_farm_tracker_identities.py"
+        / "tools/legacy/tracking/associate_farm_tracker_identities.py"
     )
     command = [sys.executable, str(script)]
     for path in report_paths:

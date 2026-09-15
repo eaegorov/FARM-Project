@@ -7,11 +7,11 @@ must not be supplied by the caller.
 
 Examples::
 
-  python scripts/tracking/run_farm_tracker_episode_suite.py --backend deva \
+  python tools/legacy/tracking/run_farm_tracker_episode_suite.py --backend deva \
     --episodes-root EPISODES --output-root OUTPUT --run-id RUN \
     --model DEVA.pth --SAM_CHECKPOINT_PATH SAM.pth --torch-hub-dir HUB
 
-  python scripts/tracking/run_farm_tracker_episode_suite.py --backend sam3 \
+  python tools/legacy/tracking/run_farm_tracker_episode_suite.py --backend sam3 \
     --episodes-root EPISODES --output-root OUTPUT --run-id RUN \
     --model SAM3_DIR --prompt-file prompts.txt
 """
@@ -21,7 +21,7 @@ from __future__ import annotations
 # Allow direct execution from the source checkout.
 import sys as _entry_sys
 from pathlib import Path as _EntryPath
-_entry_root = _EntryPath(__file__).resolve().parents[2]
+_entry_root = _EntryPath(__file__).resolve().parents[3]
 _entry_sys.path[:0] = [str(_entry_root), str(_entry_root / "src")]
 
 import argparse
@@ -37,7 +37,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -286,7 +286,7 @@ class DevaBackend:
         from deva.inference.inference_core import DEVAInferenceCore
         from deva.inference.result_utils import ResultSaver
         from deva.model.network import DEVA
-        from scripts.tracking.run_farm_deva_automatic_episode import (
+        from tools.legacy.tracking.run_farm_deva_automatic_episode import (
             TORCHVISION_BACKBONES,
             _build_parser,
             _summarize_predictions,
@@ -531,7 +531,7 @@ class Sam3Backend:
         import torch
         from PIL import Image
         from transformers import Sam3VideoModel, Sam3VideoProcessor
-        from scripts.tracking.run_farm_sam3_concept_episode import (
+        from tools.legacy.tracking.run_farm_sam3_concept_episode import (
             _compose_short_id_mask,
             _load_pinned_cv_utils_kernel,
             _parser,

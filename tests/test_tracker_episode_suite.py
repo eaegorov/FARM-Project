@@ -18,7 +18,7 @@ MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
-RUNNER_PATH = ROOT / "scripts/tracking/run_farm_tracker_episode_suite.py"
+RUNNER_PATH = ROOT / "tools/legacy/tracking/run_farm_tracker_episode_suite.py"
 RUNNER_SPEC = importlib.util.spec_from_file_location(
     "farm_tracker_suite_runner", RUNNER_PATH
 )

@@ -9,8 +9,6 @@ Run Python commands inside the pinned FARM Docker environment.
 | `geometry/` | 2D mask refinement, 3D association, OBB fitting, assemblies and geometric audits |
 | `semantics/` | Vocabulary proposals, crop reviews, labels, captions and semantic reconciliation |
 | `evaluation/` | Frozen folds, heldout comparison, eligibility, release gates and reports |
-| `tracking/` | Tracker episodes and cross-view identity experiments |
-| `grouping/` | Native Gaussian identity grouping experiments |
 | `quality/` | Baseline preservation, inspection packets and annotation interchange |
 
 Root-level tools handle scene ingress, rendering, selection, environment setup,
@@ -30,3 +28,5 @@ Historical experiment manifests retain their original commands and source
 snapshots. For current development use the paths above; no duplicate wrapper
 files are kept under the old flat layout. Experiment images, arrays, model
 caches and reports belong under the configured scene output root, not here.
+
+Historical tracking and Gaussian Grouping runners live in [tools/legacy](../tools/legacy/README.md), outside the supported launch scripts.

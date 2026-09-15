@@ -1,0 +1,46 @@
+{
+  "version": "ui-51b2f65_v1",
+  "approved_date": "2026-09-15",
+  "source_commit": "51b2f6535fbb5a156ffc05aa7a22d635821c0bff",
+  "change_policy": "Explicit user instruction required for visual layout, controls, defaults, interactions or viewer runtime changes. Scene catalog data may be updated independently.",
+  "files": {
+    "src/farm_runtime/quality/viewer.py": "b1d14fd1ddae866da9231d2cd7bedcae6750cb16a340062ad04b96657ca5c9da",
+    "src/farm_runtime/quality/viewer_geometry.py": "67069548f7680e8eceae878ee75521196397c54c45813cb82d16ac29d2bd8c4e",
+    "src/farm_runtime/unified_viewer.py": "a33cf1b5e0de0d27a1b7d20a86f4d4f1db7968369e9237a18434f4a1c55e2542"
+  },
+  "runtime_image": "sha256:52369591dfc734774319319a5c7fcdb513c716361d186d52932307e9f8659a8e",
+  "viser_version": "1.0.30",
+  "approved_features": [
+    "English right sidebar",
+    "black scene background",
+    "prominent object ID and name",
+    "cyan selected bounding-box edges",
+    "natural and instance colors for points and Gaussians",
+    "3D lifting masks switch",
+    "2D mask and 3D box source photographs",
+    "object viewpoints",
+    "scene selector on port 8080"
+  ],
+  "reference_images": [
+    {
+      "path": "/home/ubuntu/workspace/3dgs_work/output/farm_pipeline/research/current/viewer/factory_overview.png",
+      "sha256": "102587f9d066a9b6cf91ed9a90bf0c254b30e46e5c107b52fc907a07698715bf"
+    },
+    {
+      "path": "/home/ubuntu/workspace/3dgs_work/output/farm_pipeline/research/current/viewer/factory_instances_v2.png",
+      "sha256": "9490b965c7a4dd949a5276aacde140c13e21613463deb13620472d27c8696b7c"
+    },
+    {
+      "path": "/home/ubuntu/workspace/3dgs_work/output/farm_pipeline/research/current/viewer/factory_photo_box_v2.png",
+      "sha256": "7e27be322583c091e588b5e7daacfdea9b7173bb8197ef077ae918ffe42ae885"
+    },
+    {
+      "path": "/home/ubuntu/workspace/3dgs_work/output/farm_pipeline/research/current/viewer/industrial_instances_v2.png",
+      "sha256": "8828457d0a70f08b1d1465def62dc92ef99be3da8922c869986a70e9f5b96306"
+    },
+    {
+      "path": "/home/ubuntu/workspace/3dgs_work/output/farm_pipeline/research/current/viewer/knaack_instances_v2.png",
+      "sha256": "4745f7aaef1819835d752aa4a6b4e37dc47933038425ca862437a21488b13125"
+    }
+  ]
+}

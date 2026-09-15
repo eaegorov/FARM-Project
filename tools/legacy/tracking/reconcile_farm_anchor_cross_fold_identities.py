@@ -11,7 +11,7 @@ from __future__ import annotations
 # Allow direct execution from the source checkout.
 import sys as _entry_sys
 from pathlib import Path as _EntryPath
-_entry_root = _EntryPath(__file__).resolve().parents[2]
+_entry_root = _EntryPath(__file__).resolve().parents[3]
 _entry_sys.path[:0] = [str(_entry_root), str(_entry_root / "src")]
 
 import argparse
@@ -28,7 +28,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 SRC = ROOT / "src"
 for entry in (ROOT, SRC):
     if str(entry) not in sys.path:

@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/tracking/postprocess_farm_tracker_ab.py"
+SCRIPT = ROOT / "tools/legacy/tracking/postprocess_farm_tracker_ab.py"
 SPEC = importlib.util.spec_from_file_location("farm_tracker_ab_postprocess", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
