@@ -13,3 +13,7 @@ Updating scene catalogs, masks, labels and boxes is allowed independently; this 
 ## Results and cleanup
 
 Keep chronological reports and meaningful evaluation evidence. Historical reports are append-only or dated; do not silently replace previous results. Current operational index is `output/farm_pipeline/research/current/CURRENT_RUNS.json` under the 3dgs_work workspace. Processing changes must be general, never based on evaluation object IDs. Before deleting an artifact, check active catalogs, source provenance, evaluation inputs and viewer dependencies. Never edit hard-linked immutable artifacts in place.
+
+## Canonical maintained plan
+
+The user explicitly placed the maintained plan at `output/farm_pipeline/research/current/plan_10_09_2026.md` under the 3dgs_work workspace. Keep it there. Update it together with current statuses, accepted/rejected results, limitations and next steps; preserve prior decisions. Cleanup is not authorization to relocate it or create a duplicate plan in the farm_pipeline root. If paths change elsewhere, repair their links instead.
