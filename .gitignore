@@ -23,6 +23,8 @@ models/*
 # Local run outputs
 /output/
 /log/
+/.local/
+/_ai/
 FARM-Project-*.tar.gz
 
 # Colcon artifacts (colcon writes into the bind-mounted repo root)

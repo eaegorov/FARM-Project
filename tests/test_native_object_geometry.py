@@ -44,3 +44,26 @@ def test_native_obb_flags_thickness_sensitive_to_small_outlier_population():
     assert stability["probe_dimensions_m"][2] < 0.003
     assert obb["dimensions_m"][2] > 0.05
     assert stability["physical_size_validated"] is False
+
+
+@pytest.mark.parametrize('tail', [0.0, 0.005, 0.025, 0.05, 0.099])
+def test_combined_quantiles_preserve_extents_and_tail_diagnostics_exactly(tail):
+    rng = np.random.default_rng(761)
+    for case in range(15):
+        points = np.round(rng.normal(size=(350, 3)), 1)
+        points[:, 2] *= 1e-4
+        weights = (10.0 ** rng.uniform(-25, 25, len(points))
+                   if case % 3 == 0 else rng.random(len(points)))
+        weights[::4] = 0
+        rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        rotation[:, 0] *= np.linalg.det(rotation)
+        origin = np.average(points, axis=0, weights=weights)
+        local = (points-origin) @ rotation
+        extents = np.array([weighted_quantile(local[:, axis], weights, [tail, 1-tail]) for axis in range(3)])
+        probe = max(tail, .025)
+        probe_extents = np.array([weighted_quantile(local[:, axis], weights, [probe, 1-probe]) for axis in range(3)])
+        expected_dimensions = np.maximum(extents[:, 1]-extents[:, 0], 0)
+        result = fit_native_obb(points, weights, rotation, tail_fraction=tail)
+        assert result['dimensions_m'] == expected_dimensions.tolist()
+        assert result['center_m'] == (origin + ((extents[:, 0]+extents[:, 1])*.5) @ rotation.T).tolist()
+        assert result['extent_stability']['probe_dimensions_m'] == np.maximum(probe_extents[:, 1]-probe_extents[:, 0], 0).tolist()

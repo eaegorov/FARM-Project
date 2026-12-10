@@ -30,13 +30,39 @@ def image_identity(name: str) -> dict[str, str]:
     return matches[0].groupdict()
 
 
-def exposure_ledger(roots: Sequence[Path], excluded_root: Path | None = None) -> dict[str, Any]:
+def exposure_ledger(
+    roots: Sequence[Path],
+    excluded_root: Path | None = None,
+    *,
+    scene_id: str | None = None,
+    source_ply: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Conservative observed-frame ledger. No image pixels are read.
+
+    Every explicitly supplied history root is scanned, regardless of its name.
+    A target scene/source binding records whose holdout protocol this is; it
+    does not independently prove the ownership of historical files. Unbound
+    history is included conservatively, even if its timestamps might belong
+    to another scene. Callers should supply scene-scoped history roots.
 
     Full COLMAP metadata listing every registered camera is intentionally not
     evidence that every image was used. Materialized frames and output images
     are evidence. Missing/deleted historical runs remain a stated limitation.
     """
+    if (scene_id is None) != (source_ply is None):
+        raise ValueError("scene_id and source_ply must be provided together")
+    target = None
+    if scene_id is not None:
+        if (not isinstance(scene_id, str) or not scene_id.strip()
+                or any(ord(char) < 32 for char in scene_id)
+                or not isinstance(source_ply, Mapping)
+                or not isinstance(source_ply.get("sha256"), str)
+                or re.fullmatch(r"[a-f0-9]{64}", source_ply["sha256"]) is None
+                or not isinstance(source_ply.get("path"), str)
+                or not Path(source_ply["path"]).is_absolute()
+                or type(source_ply.get("bytes")) is not int or source_ply["bytes"] <= 0):
+            raise ValueError("expected a scene ID and a SHA-bound source PLY descriptor")
+        target = {"scene_id": scene_id, "source_ply": dict(source_ply)}
     by_timestamp: dict[str, set[str]] = defaultdict(set)
     artifacts = []
     for root in roots:
@@ -44,8 +70,6 @@ def exposure_ledger(roots: Sequence[Path], excluded_root: Path | None = None) ->
             if not p.is_file() or "source_snapshot" in p.parts:
                 continue
             if excluded_root and (p == excluded_root or excluded_root in p.parents):
-                continue
-            if "factory" not in str(p).lower():
                 continue
             if p.name == "frames.json":
                 payload = json.loads(p.read_text())
@@ -73,8 +97,17 @@ def exposure_ledger(roots: Sequence[Path], excluded_root: Path | None = None) ->
             elif p.suffix.lower() in (".jpg", ".jpeg", ".png"):
                 for match in NAME.finditer(p.name):
                     by_timestamp[match["timestamp"]].add(str(p))
+    unbound = {path for paths in by_timestamp.values() for path in paths}
     return {
-        "schema": "farm.gold-exposure-ledger.v1", "roots": list(map(str, roots)),
+        "schema": "farm.gold-exposure-ledger.v2", "roots": list(map(str, roots)),
+        "target": target,
+        "history_scope_policy": "all_supplied_roots_conservative",
+        "unbound_history_artifact_count": len(unbound),
+        "history_scope_warning": (
+            "History scene ownership is not independently verified. Every matching timestamp "
+            "under the supplied roots is treated as seen, including possible cross-scene "
+            "timestamp collisions; use scene-scoped history roots."
+        ),
         "observed_timestamps": sorted(by_timestamp),
         "evidence": {k: sorted(v) for k, v in sorted(by_timestamp.items())},
         "frame_manifests": artifacts,

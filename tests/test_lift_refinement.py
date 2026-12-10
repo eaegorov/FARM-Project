@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+from tools.farm_shaper_bridge import gaussian_lift as lift
+from tools.farm_shaper_bridge import lift_refinement
 from tools.farm_shaper_bridge.common import UNKNOWN_ID
 from tools.farm_shaper_bridge.lift_refinement import (
     apply_provisional_geometry_gate,
@@ -268,3 +272,241 @@ def test_remote_component_disabled_preserves_membership_exactly():
     )
     np.testing.assert_array_equal(result, initial)
     assert "remote_components" not in audit["objects"][0]
+
+
+def _native_conflict_case(
+    *,
+    bridges=((.020, 0, 0), (.020, .001, 0)),
+    leaves=((.044, .0005, 0),),
+    competing_bridges=(0, 1),
+    competing_weight=.02,
+):
+    """Use the production policy, including its seed and object-size gates."""
+    config, _ = lift.load_config(
+        Path(__file__).resolve().parents[1] / "configs/quality/native_rendered_v1.json"
+    )
+    count = 1400  # The unchanged 5% object cap allows at most 70 owned rows.
+    means = np.full((count, 3), 9., dtype=np.float64)
+    core_a = np.arange(64, dtype=np.int64)
+    core_b = np.arange(64, 128, dtype=np.int64)
+    bridge_indices = np.arange(128, 128 + len(bridges), dtype=np.int64)
+    leaf_indices = np.arange(128 + len(bridges), 128 + len(bridges) + len(leaves))
+    means[core_a] = np.column_stack([
+        np.zeros(64), np.arange(64) * .00001, np.zeros(64),
+    ])
+    means[core_b] = np.column_stack([
+        np.full(64, .020), -.020 + np.arange(64) * .00001, np.zeros(64),
+    ])
+    means[bridge_indices] = np.asarray(bridges).reshape(-1, 3)
+    means[leaf_indices] = np.asarray(leaves).reshape(-1, 3)
+    radii = np.full(count, .001)
+
+    def evidence(object_id, core, extra, weak_weight):
+        indices = np.r_[core, extra].astype(np.int64)
+        strong = np.isin(indices, core)
+        weight = np.where(strong, 1., weak_weight).astype(np.float32)
+        return lift.ObjectEvidence(
+            obj=SimpleNamespace(object_id=object_id, category="synthetic"),
+            indices=indices, radius_m=radii[indices], build_timestamp_count=3,
+            positive_weight=weight, negative_weight=np.zeros(len(indices), np.float32),
+            visible_weight=weight.copy(),
+            positive_timestamps=np.where(strong, 2, 1).astype(np.uint16),
+            negative_timestamps=np.zeros(len(indices), np.uint16),
+        )
+
+    items = {
+        1: evidence(1, core_a, np.r_[bridge_indices, leaf_indices], .02),
+        2: evidence(2, core_b, bridge_indices[list(competing_bridges)], competing_weight),
+    }
+    owner, confidence, support, rows, _, blocked = lift.make_claims(items, count, config)
+    assert blocked.size == 0
+    assert [row["seed_gate"] for row in rows] == ["PASS", "PASS"]
+    return SimpleNamespace(
+        config=config, means=means, radii=radii, evidence=items,
+        owner=owner, confidence=confidence, support=support,
+        rows=rows, blocked=blocked, cores=np.r_[core_a, core_b],
+        bridges=bridge_indices, leaves=leaf_indices,
+    )
+
+
+def _refine_native_case(case):
+    return refine_connected_claims(
+        case.means, case.radii, case.evidence, case.owner.copy(),
+        case.confidence.copy(), case.support.copy(), case.blocked, case.config,
+    )
+
+
+@pytest.mark.parametrize("competing_weight, bridge_owner", [(.02, UNKNOWN_ID), (100., 2)])
+def test_native_policy_prunes_descendant_of_ambiguous_or_foreign_bridges(
+    competing_weight, bridge_owner,
+):
+    case = _native_conflict_case(competing_weight=competing_weight)
+    owner, confidence, support, audit = _refine_native_case(case)
+    np.testing.assert_array_equal(owner[case.bridges], bridge_owner)
+    np.testing.assert_array_equal(owner[case.leaves], UNKNOWN_ID)
+    np.testing.assert_array_equal(confidence[case.leaves], 0)
+    np.testing.assert_array_equal(support[case.leaves], 0)
+    np.testing.assert_array_equal(owner[case.cores], case.owner[case.cores])
+    np.testing.assert_array_equal(confidence[case.cores], case.confidence[case.cores])
+    np.testing.assert_array_equal(support[case.cores], case.support[case.cores])
+    assert audit["post_conflict_rechecked_objects"] == 1
+    assert audit["post_conflict_pruned_gaussians"] == 1
+    assert audit["objects"][0]["post_conflict_pruned_gaussians"] == 1
+    assert audit["objects"][0]["connected_proposals"] == 3
+    assert audit["objects"][0]["maximum_growth_step"] == 2
+    assert audit["objects"][0]["added_gaussians"] == 0
+    owner, _, _, geometry = apply_provisional_geometry_gate(
+        owner, confidence, support, case.rows, len(owner), case.config,
+    )
+    assert geometry["rejected_object_ids"] == []
+    np.testing.assert_array_equal(owner[case.cores], case.owner[case.cores])
+
+
+def test_conflict_replay_requires_both_configured_neighbors():
+    case = _native_conflict_case(competing_bridges=(0,))
+    owner, _, _, audit = _refine_native_case(case)
+    assert owner[case.bridges[0]] == UNKNOWN_ID
+    assert owner[case.bridges[1]] == 1
+    assert owner[case.leaves[0]] == UNKNOWN_ID
+    # One surviving bridge gives a path, but the policy requires two neighbors.
+    assert np.linalg.norm(case.means[case.bridges[1]] - case.means[case.leaves[0]]) < .025
+    assert audit["post_conflict_pruned_gaussians"] == 1
+    assert audit["added"] == 1
+
+
+def test_conflict_replay_preserves_descendant_with_alternate_winning_anchors():
+    case = _native_conflict_case(
+        bridges=((.020, 0, 0), (.020, .001, 0), (.020, .002, 0), (.020, .003, 0)),
+        leaves=((.044, .0015, 0),),
+    )
+    owner, _, _, audit = _refine_native_case(case)
+    np.testing.assert_array_equal(owner[case.bridges[:2]], UNKNOWN_ID)
+    np.testing.assert_array_equal(owner[case.bridges[2:]], 1)
+    np.testing.assert_array_equal(owner[case.leaves], 1)
+    assert audit["post_conflict_rechecked_objects"] == 1
+    assert audit["post_conflict_pruned_gaussians"] == 0
+    assert audit["added"] == 3
+
+
+def test_conflict_replay_uses_adaptive_radius_above_25mm():
+    case = _native_conflict_case()
+    case.radii[:] = .012
+    owner, _, _, audit = _refine_native_case(case)
+    np.testing.assert_array_equal(owner[case.bridges], UNKNOWN_ID)
+    np.testing.assert_array_equal(owner[case.leaves], 1)
+    distance = np.linalg.norm(case.means[case.cores[:64]] - case.means[case.leaves[0]], axis=1)
+    assert distance.min() > case.config["refinement"]["minimum_connection_radius_m"]
+    assert distance.max() < 2 * (.012 + .012)
+    assert audit["post_conflict_rechecked_objects"] == 1
+    assert audit["post_conflict_pruned_gaussians"] == 0
+
+
+def test_conflict_replay_does_not_bootstrap_a_disconnected_winner_cycle():
+    case = _native_conflict_case(
+        leaves=((.044, .0005, 0), (.0441, .0005, 0), (.0442, .0005, 0)),
+    )
+    owner, confidence, support, audit = _refine_native_case(case)
+    # All three leaves have two same-owner peers, but none reaches an original core.
+    np.testing.assert_array_equal(owner[case.leaves], UNKNOWN_ID)
+    np.testing.assert_array_equal(confidence[case.leaves], 0)
+    np.testing.assert_array_equal(support[case.leaves], 0)
+    assert audit["post_conflict_pruned_gaussians"] == 3
+    assert audit["added"] == 0
+
+
+def test_refinement_does_not_grow_without_an_owned_core():
+    case = _native_conflict_case()
+    missing_core = case.owner == 1
+    case.owner[missing_core] = UNKNOWN_ID
+    case.confidence[missing_core] = 0
+    case.support[missing_core] = 0
+    owner, _, _, audit = _refine_native_case(case)
+    assert not np.any(owner == 1)
+    np.testing.assert_array_equal(owner[case.leaves], UNKNOWN_ID)
+    assert audit["objects"][0]["connected_proposals"] == 0
+
+
+def _extra_hop_case():
+    return _native_conflict_case(
+        bridges=((.015, 0, 0), (.015, .001, 0), (.024, 0, 0), (.024, .001, 0)),
+        leaves=((.038, 0, 0), (.038, .001, 0), (.048, .0005, 0)),
+        competing_bridges=(2, 3),
+    )
+
+
+def test_conflict_replay_does_not_allow_an_extra_growth_hop():
+    case = _extra_hop_case()
+    owner, _, _, audit = _refine_native_case(case)
+    np.testing.assert_array_equal(owner[case.bridges[:2]], 1)
+    np.testing.assert_array_equal(owner[case.bridges[2:]], UNKNOWN_ID)
+    np.testing.assert_array_equal(owner[case.leaves], [1, 1, UNKNOWN_ID])
+    # The last leaf could be reached via the retained .038m pair only on hop 3.
+    assert audit["post_conflict_pruned_gaussians"] == 1
+    assert audit["added"] == 4
+
+
+def test_uncontested_growth_keeps_exact_values_without_extra_trees(monkeypatch):
+    trees = []
+    actual_tree = lift_refinement.cKDTree
+
+    def counted_tree(*args, **kwargs):
+        trees.append(len(args[0]))
+        return actual_tree(*args, **kwargs)
+
+    monkeypatch.setattr(lift_refinement, "cKDTree", counted_tree)
+    initial = np.asarray([1, 1, UNKNOWN_ID, UNKNOWN_ID, UNKNOWN_ID], np.int32)
+    owner, confidence, support, audit = _run_refinement(initial)
+    np.testing.assert_array_equal(owner, [1, 1, 1, 1, UNKNOWN_ID])
+    np.testing.assert_array_equal(confidence, np.array([.9, .9, .775, .775, 0], np.float32))
+    np.testing.assert_array_equal(support, [2, 2, 1, 1, 0])
+    assert trees == [2, 3]
+    assert audit["post_conflict_rechecked_objects"] == 0
+    assert audit["post_conflict_pruned_gaussians"] == 0
+
+
+def test_objects_with_no_winning_proposals_do_not_build_replay_trees(monkeypatch):
+    case = _native_conflict_case(leaves=())
+    trees = []
+    actual_tree = lift_refinement.cKDTree
+
+    def counted_tree(*args, **kwargs):
+        trees.append(len(args[0]))
+        return actual_tree(*args, **kwargs)
+
+    monkeypatch.setattr(lift_refinement, "cKDTree", counted_tree)
+    owner, _, _, audit = _refine_native_case(case)
+    np.testing.assert_array_equal(owner[case.bridges], UNKNOWN_ID)
+    assert trees == [64, 64]
+    assert audit["post_conflict_rechecked_objects"] == 0
+    assert audit["post_conflict_pruned_gaussians"] == 0
+
+
+def test_conflict_pruning_is_deterministic_from_the_same_original_cores():
+    case = _extra_hop_case()
+    first = _refine_native_case(case)
+    second = _refine_native_case(case)
+    for left, right in zip(first[:3], second[:3], strict=True):
+        np.testing.assert_array_equal(left, right)
+    assert first[3] == second[3]
+
+
+def test_winners_are_idempotent_under_replay_with_fixed_original_cores():
+    case = _extra_hop_case()
+    owner, _, _, _ = _refine_native_case(case)
+    item = case.evidence[1]
+    original_cores = np.flatnonzero(case.owner[item.indices] == 1)
+    winners = np.flatnonzero(
+        (case.owner[item.indices] == UNKNOWN_ID) & (owner[item.indices] == 1)
+    )
+    purity = item.positive_weight / np.maximum(
+        item.positive_weight + item.negative_weight, item.positive_weight + 1e-8,
+    )
+    first = lift_refinement._connected_growth(
+        case.means, case.radii, item, original_cores, winners, purity, case.config["refinement"],
+    )
+    second = lift_refinement._connected_growth(
+        case.means, case.radii, item, original_cores, first[0], purity, case.config["refinement"],
+    )
+    np.testing.assert_array_equal(np.sort(first[0]), np.sort(winners))
+    for left, right in zip(first, second, strict=True):
+        np.testing.assert_array_equal(left, right)

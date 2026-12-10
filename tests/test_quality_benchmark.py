@@ -171,3 +171,116 @@ def test_renamed_navigation_visuals_mark_source_timestamp_as_seen(tmp_path):
     assert ledger["frame_manifests"][0]["physical_timestamps"] == 1
     splits = assign_splits(["000997", "000998"], set(ledger["observed_timestamps"]), seed="fixed", test_fraction=1)
     assert splits["000997"] != "test" and splits["000998"] == "test"
+
+
+def test_arbitrary_history_path_records_seen_frames_and_binds_target(tmp_path):
+    import json
+    from farm_runtime.quality_baseline import describe_file
+    source = tmp_path / "source.ply"
+    source.write_bytes(b"synthetic source identity")
+    descriptor = describe_file(source)
+    history = tmp_path / "arbitrary-recording-uuid" / "run"
+    history.mkdir(parents=True)
+    (history / "frames.json").write_text(json.dumps({
+        "frames": [{"source_image": "cam17_000123_yaw_left.jpg"}]}))
+    ledger = exposure_ledger([history], scene_id="new-scene-identity", source_ply=descriptor)
+    assert ledger["schema"] == "farm.gold-exposure-ledger.v2"
+    assert ledger["target"] == {"scene_id": "new-scene-identity", "source_ply": descriptor}
+    assert ledger["observed_timestamps"] == ["000123"]
+    splits = assign_splits(["000123", "000124"], set(ledger["observed_timestamps"]), seed="unseen", test_fraction=1)
+    assert splits["000123"] != "test" and splits["000124"] == "test"
+
+
+def test_history_directory_names_do_not_change_exposure(tmp_path):
+    import json
+    import shutil
+    original = tmp_path / "anonymous-history"
+    original.mkdir()
+    (original / "frames.json").write_text(json.dumps({
+        "frames": [{"image_name": "cam08_000101_center.png"}]}))
+    renamed = tmp_path / "unrelated-name"
+    shutil.copytree(original, renamed)
+    a, b = exposure_ledger([original]), exposure_ledger([renamed])
+    assert a["observed_timestamps"] == b["observed_timestamps"] == ["000101"]
+    assert a["unbound_history_artifact_count"] == b["unbound_history_artifact_count"] == 1
+    assert a["target"] is None and b["target"] is None
+
+
+def test_mixed_history_roots_are_included_conservatively(tmp_path):
+    import json
+    roots = [tmp_path / "first-scene", tmp_path / "second-scene"]
+    for root, timestamp in zip(roots, ("000010", "000011")):
+        root.mkdir()
+        (root / "frames.json").write_text(json.dumps({
+            "scene_id": root.name,
+            "frames": [{"source_image": f"cam05_{timestamp}_center.jpg"}]}))
+    ledger = exposure_ledger(roots)
+    assert ledger["observed_timestamps"] == ["000010", "000011"]
+    assert ledger["unbound_history_artifact_count"] == 2
+    assert ledger["history_scope_policy"] == "all_supplied_roots_conservative"
+    assert "cross-scene" in ledger["history_scope_warning"]
+    split = assign_splits(["000010", "000011", "000012"], set(ledger["observed_timestamps"]), seed="mixed", test_fraction=1)
+    assert split["000010"] != "test" and split["000011"] != "test" and split["000012"] == "test"
+
+
+def test_history_scan_excludes_its_output_and_frozen_code_snapshots(tmp_path):
+    import json
+    for folder, timestamp in ((tmp_path, "000001"),
+            (tmp_path / "source_snapshot", "000002"), (tmp_path / "new-output", "000003")):
+        folder.mkdir(exist_ok=True)
+        (folder / "frames.json").write_text(json.dumps({
+            "frames": [{"source_image": f"cam07_{timestamp}_center.jpg"}]}))
+    ledger = exposure_ledger([tmp_path], tmp_path / "new-output")
+    assert ledger["observed_timestamps"] == ["000001"]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"scene_id": "scene"}, {"source_ply": {"sha256": "0" * 64}},
+    {"scene_id": "", "source_ply": {}},
+    {"scene_id": "scene", "source_ply": {"path": "/tmp/source", "bytes": 1, "sha256": "not-a-sha"}},
+    {"scene_id": "scene", "source_ply": {"path": "relative.ply", "bytes": 1, "sha256": "0" * 64}},
+    {"scene_id": "scene", "source_ply": {"path": "/tmp/source", "bytes": True, "sha256": "0" * 64}},
+])
+def test_incomplete_or_invalid_exposure_source_binding_is_rejected(tmp_path, kwargs):
+    with pytest.raises(ValueError):
+        exposure_ledger([tmp_path], **kwargs)
+
+
+def test_manual_gold_cli_requires_explicit_scene_object_cohort(tmp_path, monkeypatch):
+    import sys
+    from scripts.quality import prepare_farm_manual_gold as module
+    calls = []
+    monkeypatch.setattr(module, "build", lambda args: calls.append(args.object_ids) or {"prepared": True})
+    argv = ["prepare_farm_manual_gold.py", "--scene-id", "arbitrary-scene",
+        "--colmap-model", str(tmp_path / "model"), "--image-root", str(tmp_path / "images"),
+        "--source-ply", str(tmp_path / "source.ply"), "--catalog", str(tmp_path / "catalog.json"),
+        "--history-roots", str(tmp_path / "history"), "--meters-per-scene-unit", "1.2",
+        "--scale-evidence", "synthetic independent length", "--output", str(tmp_path / "output")]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2 and calls == []
+    monkeypatch.setattr(sys, "argv", [*argv, "--object-ids", "500,900"])
+    assert module.main() == 0 and calls == ["500,900"]
+
+
+def test_annotation_packet_rejects_a_changed_source_descriptor(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from scripts.quality import prepare_farm_manual_gold as module
+    source = tmp_path / "source.ply"
+    source.write_bytes(b"initial source")
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"objects": [{"id": 500}]}))
+    original = module.describe_file
+    def changed_during_descriptor(path):
+        result = original(path)
+        path.write_bytes(b"different source after descriptor")
+        return result
+    monkeypatch.setattr(module, "describe_file", changed_during_descriptor)
+    monkeypatch.setattr(module, "read_colmap_cameras_and_poses", lambda path: ("text", {}, [], []))
+    args = SimpleNamespace(output=tmp_path / "output", meters_per_scene_unit=1.2,
+        colmap_model=tmp_path / "model", catalog=catalog, object_ids="500", source_ply=source)
+    with pytest.raises(ValueError, match="source PLY changed"):
+        module.build(args)
+    assert not args.output.exists()

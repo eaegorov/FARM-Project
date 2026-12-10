@@ -172,11 +172,6 @@ def _gltf_accessor_array(gltf: Mapping[str, Any], bin_chunk: bytes, accessor_idx
     return arr.copy()
 
 
-def _object_label_tokens(label: str) -> List[str]:
-    text = re.sub(r"[^a-z0-9]+", " ", str(label).lower()).strip()
-    return [tok for tok in text.split() if tok]
-
-
 @dataclass(frozen=True)
 class EvalFrame:
     """RGB-D frame data needed for visible-mask projection."""

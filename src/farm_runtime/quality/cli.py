@@ -5,12 +5,16 @@ import importlib
 import sys
 
 ACTIONS = {
+    "export-studio-result": "studio_result",
+    "strict-surface-recovery": "strict_surface_recovery",
     "viewer": "viewer",
     "scene-profile": "scene_profile",
     "scene-catalog": "scene_catalog",
     "final-geometry": "final_geometry",
     "clean-native-support": "support_cleanup",
     "audit-region-semantics": "region_semantics",
+    "replay-region-semantics": "region_semantics_replay",
+    "final-mask-audit": "final_mask_audit",
     "scene-vocabulary": "scene_vocabulary",
     "concept-discovery": "concept_discovery",
     "complementary-discovery": "complementary_discovery",

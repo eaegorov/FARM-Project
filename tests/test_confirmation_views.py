@@ -43,7 +43,7 @@ def test_profile_preserves_prefix_and_confirmation_uses_refined_native(tmp_path)
     for stage in extra:
         c = stage["command"]
         assert c[c.index("--native") + 1].endswith(
-            "/label_refinement/native/manifest.json"
+            "/label_refinement/catalog/effective_native.json"
         )
         assert c[c.index("--catalog") + 1].endswith(
             "/label_refinement/catalog/catalog.json"

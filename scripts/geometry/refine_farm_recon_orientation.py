@@ -146,13 +146,6 @@ def pose_applied_canonical_up(params_path: Path) -> np.ndarray:
     return _unit(np.asarray([0.0, 0.0, scale[2]]) @ rotation, name="pose-applied canonical up")
 
 
-def _deterministic_sample(points: np.ndarray, maximum: int) -> np.ndarray:
-    values = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-    if len(values) <= int(maximum):
-        return values
-    return values[np.linspace(0, len(values) - 1, int(maximum), dtype=np.int64)]
-
-
 def _target_mask_small(mask: np.ndarray, size: int) -> np.ndarray:
     image = Image.fromarray(np.asarray(mask, dtype=np.uint8) * 255)
     resized = image.resize((int(size), int(size)), Image.Resampling.NEAREST)

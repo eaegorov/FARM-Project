@@ -17,7 +17,7 @@ import time
 
 import numpy as np
 
-from farm_runtime.instance_bank import filter_instance_bank
+from farm_runtime.instance_bank import validate_instance_bank
 from farm_runtime.native_object_geometry import fit_native_obb, propose_native_yaw
 from farm_runtime.quality.final_geometry import resolve_catalog_file
 from farm_runtime.quality.mask_refinement import checked_file
@@ -112,7 +112,7 @@ def export(catalog_path, anchors_path, output, world_up, *, visible_observations
     bank_path = resolve_catalog_file(catalog['native_mask_bank'], catalog_path)
     with np.load(bank_path, allow_pickle=False) as raw:
         bank = {k: raw[k].copy() for k in raw.files}
-    filter_instance_bank(bank, bank['object_ids'], source_count=catalog['source_gaussian_count'])
+    validate_instance_bank(bank, source_count=catalog['source_gaussian_count'])
     positions = {int(oid): j for j, oid in enumerate(bank['object_ids'])}
     rows = {o['object_id']: o for o in catalog['objects']}
     for oid, j in positions.items():

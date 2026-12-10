@@ -44,14 +44,6 @@ def _safe_int(x: Any, default: int = 0) -> int:
         return default
 
 
-def _to_numpy_1d(t) -> np.ndarray:
-    if t is None:
-        return np.zeros(0, dtype=np.float64)
-    if isinstance(t, torch.Tensor):
-        return t.detach().to("cpu", dtype=torch.float32).numpy().reshape(-1)
-    return np.asarray(t).reshape(-1)
-
-
 def _to_numpy(t) -> np.ndarray:
     if t is None:
         return np.zeros(0, dtype=np.float64)

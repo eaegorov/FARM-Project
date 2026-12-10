@@ -51,25 +51,22 @@ def fit_native_obb(points, weights, prior_rotation, *, tail_fraction=0.005):
         raise ValueError("tail fraction must be within [0, .1)")
     origin = np.average(points, axis=0, weights=weights)
     local = (points - origin) @ rotation
-    extents = np.array(
+    probe_tail = max(tail_fraction, 0.025)
+    quantiles = np.array(
         [
             weighted_quantile(
-                local[:, axis], weights, [tail_fraction, 1 - tail_fraction]
+                local[:, axis], weights,
+                [tail_fraction, 1 - tail_fraction, probe_tail, 1 - probe_tail],
             )
             for axis in range(3)
         ]
     )
+    extents = quantiles[:, :2]
     lo, hi = extents[:, 0], extents[:, 1]
     center = origin + ((lo + hi) * 0.5) @ rotation.T
     dimensions = np.maximum(hi - lo, 0.0)
     inside = np.all((local >= lo) & (local <= hi), axis=1)
-    probe_tail = max(tail_fraction, 0.025)
-    probe_extents = np.array(
-        [
-            weighted_quantile(local[:, axis], weights, [probe_tail, 1 - probe_tail])
-            for axis in range(3)
-        ]
-    )
+    probe_extents = quantiles[:, 2:]
     probe_dimensions = np.maximum(probe_extents[:, 1] - probe_extents[:, 0], 0)
     sensitivity = np.maximum(dimensions - probe_dimensions, 0)
     relative = sensitivity / np.maximum(dimensions, 1e-12)

@@ -140,42 +140,12 @@ def _blind_category(row: Mapping[str, Any]) -> str:
     return _canonical_category(value)
 
 
-def _event_category(event: Mapping[str, Any]) -> str:
-    contract = event.get("label_contract")
-    value = event.get("category")
-    if not str(value or "").strip() and isinstance(contract, Mapping):
-        value = contract.get("category")
-    return _canonical_category(value)
-
-
 def _exact_event_category(event: Mapping[str, Any]) -> str:
     contract = event.get("label_contract")
     value = event.get("category")
     if not str(value or "").strip() and isinstance(contract, Mapping):
         value = contract.get("category")
     return _exact_category(value)
-
-
-def _publication_category_reasons(
-    initial: Mapping[str, Any], verification: Mapping[str, Any]
-) -> list[str]:
-    initial_category = _event_category(initial)
-    verification_category = _event_category(verification)
-    reasons: list[str] = []
-    if not initial_category or not verification_category:
-        reasons.append("vlm_two_pass_category_missing")
-    if (
-        initial_category in PUBLISH_FORBIDDEN_GENERIC_CATEGORIES
-        or verification_category in PUBLISH_FORBIDDEN_GENERIC_CATEGORIES
-    ):
-        reasons.append("vlm_category_too_generic_for_publication")
-    if (
-        initial_category
-        and verification_category
-        and initial_category != verification_category
-    ):
-        reasons.append("vlm_two_pass_category_disagreement")
-    return reasons
 
 
 def _exact_category(value: object) -> str:

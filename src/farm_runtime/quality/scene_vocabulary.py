@@ -35,7 +35,17 @@ def validate_vocabulary(text, ids):
         or {r.get("image_id") for r in rows} != set(ids)
     ):
         raise ValueError("wrong vocabulary image IDs")
+    defaulted_fields = []
     for row in rows:
+        # Some otherwise complete replies omit an empty transient list. This
+        # auxiliary field may be absent; explicit invalid values and the two
+        # category-bearing fields remain errors. Keep normalization visible in
+        # the parsed evidence while LocalObjectReviewer retains the raw reply.
+        if "transient" not in row:
+            row["transient"] = []
+            defaulted_fields.append(
+                {"image_id": row["image_id"], "field": "transient", "value": []}
+            )
         for field in ("objects", "structures", "transient"):
             terms = row.get(field)
             if (
@@ -47,6 +57,7 @@ def validate_vocabulary(text, ids):
             ):
                 raise ValueError("invalid category list")
             row[field] = sorted({" ".join(x.lower().split()) for x in terms})
+    result["defaulted_fields"] = defaulted_fields
     return result
 
 

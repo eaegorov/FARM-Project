@@ -38,6 +38,9 @@ POLICY = dict(
     expansion_boundary_tolerance_pixels=2,
     expansion_foreground_threshold=0.02,
     maximum_unexplained_expansion_fraction=0.5,
+    contraction_boundary_tolerance_pixels=2,
+    contraction_background_threshold=0.02,
+    maximum_unexplained_contraction_fraction=0.5,
 )
 
 
@@ -107,6 +110,33 @@ def expansion_evidence(mask, source, foreground, policy=POLICY):
     )
 
 
+def contraction_evidence(mask, source, background, policy=POLICY):
+    """Substantial removal needs negative evidence, not merely absent foreground.
+
+    Ignore the same small raster-boundary tolerance used for expansion. Unknown
+    pixels farther from the proposed boundary cannot justify removing a region.
+    Refuse an unsupported proposal; do not graft the source back into it, since
+    the source can itself contain incorrect foreground.
+    """
+    from scipy.ndimage import binary_dilation
+
+    retained_boundary = binary_dilation(
+        mask, iterations=policy["contraction_boundary_tolerance_pixels"]
+    )
+    removed = source & ~retained_boundary
+    count = int(removed.sum())
+    unexplained = int(
+        (removed & (background <= policy["contraction_background_threshold"])).sum()
+    )
+    fraction = unexplained / count if count else 0.0
+    return dict(
+        beyond_candidate_boundary_pixels=count,
+        unexplained_pixels=unexplained,
+        unexplained_fraction=fraction,
+        supported=fraction <= policy["maximum_unexplained_contraction_fraction"],
+    )
+
+
 def choose_proposal(masks, foreground, background, policy=POLICY):
     """Return a candidate recommendation or explicit abstention, with baseline."""
     metrics = {
@@ -162,6 +192,12 @@ def choose_proposal(masks, foreground, background, policy=POLICY):
     if not extension["supported"]:
         return dict(
             decision="unsupported_expansion", selected=None, best=best, metrics=metrics
+        )
+    contraction = contraction_evidence(masks[best], masks["source"], background, policy)
+    metrics[best]["contraction"] = contraction
+    if not contraction["supported"]:
+        return dict(
+            decision="unsupported_contraction", selected=None, best=best, metrics=metrics
         )
     return dict(
         decision="other_view_consistent_improvement", selected=best, metrics=metrics

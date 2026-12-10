@@ -25,6 +25,11 @@ from farm_runtime.quality_benchmark import (
 )
 
 
+def _source_identity(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 def select_timestamps(rows: list[dict], count: int) -> list[dict]:
     """Greedy spatially diverse navigation views; uses camera geometry only."""
     selected = []
@@ -55,7 +60,13 @@ def build(args) -> dict:
     requested = [int(x) for x in args.object_ids.split(",")]
     if len(set(requested)) != len(requested) or set(requested) - objects.keys():
         raise ValueError("pilot IDs must be unique and present in the navigation catalog")
-    ledger = exposure_ledger(args.history_roots, args.output)
+    source_identity = _source_identity(args.source_ply)
+    source_ply = describe_file(args.source_ply)
+    if _source_identity(args.source_ply) != source_identity:
+        raise ValueError("source PLY changed while its descriptor was being prepared")
+    ledger = exposure_ledger(
+        args.history_roots, args.output, scene_id=args.scene_id, source_ply=source_ply
+    )
     image_groups = defaultdict(list)
     for pose in poses:
         identity = image_identity(pose.name)
@@ -165,6 +176,8 @@ def build(args) -> dict:
                     "camera_from_world_scene_units": pose.camera_from_world.tolist(),
                     "annotation_status": "UNANNOTATED", "negative_evidence": False,
                 })
+    if _source_identity(args.source_ply) != source_identity:
+        raise ValueError("source PLY changed during annotation packet preparation")
     packet = {
         "schema": "farm.manual-gold-packet.v1", "scene_id": args.scene_id,
         "status": "PENDING_TWO_INDEPENDENT_HUMAN_REVIEWS", "gold": False,
@@ -181,7 +194,7 @@ def build(args) -> dict:
                       "support_state": describe_file(args.support_state) if args.support_state else None,
                       "support_diagnostics": support_diagnostics,
                       "visibility_requires_human_review": True, "deficits": deficits},
-        "source_ply": describe_file(args.source_ply),
+        "source_ply": source_ply,
         "colmap_model": [describe_file(p) for p in sorted(args.colmap_model.iterdir()) if p.is_file()],
         "navigation_catalog": describe_file(args.catalog),
         "meters_per_scene_unit": args.meters_per_scene_unit,
@@ -229,7 +242,10 @@ def main() -> int:
     p.add_argument("--scale-evidence", required=True)
     p.add_argument("--support-state", type=Path)
     p.add_argument("--test-fraction", type=float, default=0.20)
-    p.add_argument("--object-ids", default="37,27,2,108,0,47")
+    p.add_argument(
+        "--object-ids", required=True,
+        help="Explicit comma-separated navigation object IDs from this scene; no scene-specific default.",
+    )
     p.add_argument("--timestamps-per-split", type=int, default=2)
     p.add_argument("--seed", default="farm-v12-manual-gold-2026-09-04-v1")
     p.add_argument("--output", type=Path, required=True)

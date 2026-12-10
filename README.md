@@ -44,8 +44,14 @@ COLMAP + RGB + 3DGS
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Если нужно понять, можно ли отдавать
 результат руководству — с [docs/QUALITY.md](docs/QUALITY.md).
 
-Текущий общий профиль, роли моделей, измеренное время и ограничения: [3DGS + COLMAP quality pipeline](docs/QUALITY_SCENE_PROFILE_RU.md). История V12: [FARM V12](docs/FARM_QUALITY_V12_RU.md).
+Текущий общий профиль, роли моделей, измеренное время и ограничения: [3DGS + COLMAP quality pipeline](docs/QUALITY_SCENE_PROFILE_RU.md).
+Контракты дополнительных операций: [strict surface recovery](docs/STRICT_SURFACE_RECOVERY.md),
+[region-semantics replay](docs/REGION_SEMANTICS_REPLAY.md), [native result export](docs/NATIVE_RESULT_BUNDLE.md).
 Структура инструментов: [scripts/README.md](scripts/README.md).
+
+Локальные AI-handoffs, scorecards и журналы экспериментов хранятся в игнорируемом
+`_ai/`; они не входят в комплект проектной документации Git. История V12
+сохранена там отдельно от инструкций действующего профиля.
 
 Состояние на 2026-08-24:
 

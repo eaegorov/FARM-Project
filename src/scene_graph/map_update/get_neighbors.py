@@ -152,44 +152,6 @@ def _hellinger_distance(mu1, S1, mu2, S2, eps=DEFAULT_HELLINGER_MATCH_FLOOR):
     return H2
 
 
-def _regroup_by_detection(det_ids, obj_ids, num_detections):
-    """
-    Regroup flat (detection_id, object_id) pairs into per-detection lists.
-
-    Args:
-        det_ids: (K,) detection indices
-        obj_ids: (K,) object indices
-        num_detections: M, total number of detections
-
-    Returns:
-        neighbors: list of M tensors, neighbors[i] = object indices for detection i
-    """
-    neighbors = [torch.empty(0, dtype=torch.long, device=det_ids.device) for _ in range(num_detections)]
-
-    if det_ids.numel() == 0:
-        return neighbors
-
-    # Sort by detection id
-    srt = torch.argsort(det_ids)
-    det_sorted = det_ids[srt]
-    obj_sorted = obj_ids[srt]
-
-    # Count neighbors per detection
-    counts = torch.bincount(det_sorted, minlength=num_detections)
-
-    # Compute start/end indices
-    csum = counts.cumsum(0)
-    start = torch.zeros_like(csum)
-    start[1:] = csum[:-1]
-
-    # Extract slices
-    for d in range(num_detections):
-        if counts[d] > 0:
-            neighbors[d] = obj_sorted[start[d] : csum[d]]
-
-    return neighbors
-
-
 @torch.no_grad()
 def get_neighbors(
     detections_dict,

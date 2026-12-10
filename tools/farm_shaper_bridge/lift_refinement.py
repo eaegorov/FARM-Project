@@ -249,6 +249,8 @@ def refine_connected_claims(
             "proposed": 0,
             "added": 0,
             "ambiguous": 0,
+            "post_conflict_rechecked_objects": 0,
+            "post_conflict_pruned_gaussians": 0,
             "objects_grown": 0,
             "objects": object_rows,
         }
@@ -321,6 +323,7 @@ def refine_connected_claims(
             "eligible_build_evidence": int(len(eligible_local)),
             "connected_proposals": int(len(grown_indices)),
             "added_gaussians": 0,
+            "post_conflict_pruned_gaussians": 0,
             "maximum_growth_step": int(grown_step.max()) if len(grown_step) else 0,
             "median_connection_distance_m": (
                 float(np.median(grown_distance)) if len(grown_distance) else None
@@ -333,6 +336,39 @@ def refine_connected_claims(
         minimum_margin=float(policy["minimum_winner_margin"]),
         minimum_ratio=float(policy["minimum_winner_ratio"]),
     )
+    rechecked_objects = 0
+    pruned_total = 0
+    for proposal, row in zip(proposals, object_rows, strict=True):
+        object_id = int(proposal["object_id"])
+        indices = proposal["indices"]
+        won = proposal_labels[indices] == object_id
+        if not np.any(won) or np.all(won):
+            continue
+        # A proposed anchor may lose ownership during arbitration. Replay only
+        # the surviving winners from the original cores, with the same growth
+        # rules, so an unsupported descendant cannot survive its lost anchors.
+        item = evidence[object_id]
+        core_local = np.flatnonzero(labels[item.indices] == object_id).astype(np.int64)
+        winning_local = np.flatnonzero(
+            proposal_labels[item.indices] == object_id
+        ).astype(np.int64)
+        purity = item.positive_weight / np.maximum(
+            item.positive_weight + item.negative_weight,
+            item.positive_weight + 1e-8,
+        )
+        connected_local, _, _ = _connected_growth(
+            means_m, radius_m, item, core_local, winning_local, purity, policy
+        )
+        winners = indices[won]
+        disconnected = winners[~_membership_mask(
+            np.sort(item.indices[connected_local]), winners
+        )]
+        proposal_labels[disconnected] = UNKNOWN_ID
+        proposal_confidence[disconnected] = 0
+        proposal_support[disconnected] = 0
+        row["post_conflict_pruned_gaussians"] = int(len(disconnected))
+        rechecked_objects += 1
+        pruned_total += len(disconnected)
     accepted = (proposal_labels >= 0) & (labels == UNKNOWN_ID)
     if np.any(_membership_mask(blocked, np.flatnonzero(accepted))):
         raise AssertionError("refinement attempted to promote a strong unresolved conflict")
@@ -373,6 +409,8 @@ def refine_connected_claims(
         "proposed": int(sum(row["connected_proposals"] for row in object_rows)),
         "added": int(np.count_nonzero(accepted)),
         "ambiguous": int(conflict["ambiguous"]),
+        "post_conflict_rechecked_objects": rechecked_objects,
+        "post_conflict_pruned_gaussians": int(pruned_total),
         "objects_grown": int(sum(row["added_gaussians"] > 0 for row in object_rows)),
         "objects": object_rows,
     }

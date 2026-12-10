@@ -2,7 +2,9 @@ import json
 from copy import deepcopy
 import numpy as np
 import pytest
-from farm_runtime.quality.region_semantics import route_floor, validate_response, partition
+from farm_runtime.quality.region_semantics import (
+    FLOOR_NAMES, is_floor_name, route_floor, validate_response, partition,
+)
 
 
 def evidence():
@@ -26,6 +28,55 @@ def test_independent_views_and_broad_masks_are_required():
     v,r=evidence();r['validation_error']='bad JSON';assert not route_floor(v,r)
     v,r=evidence();r['parsed']['views'][1]['image_id']=7;assert not route_floor(v,r)
     with pytest.raises(ValueError):validate_response('{"views":[],"views":[]}',[])
+
+
+@pytest.mark.parametrize('label', [
+    'wooden floor', 'wood floor', 'tile floor', 'tiled floor surface',
+    'stone floor', 'vinyl floor', 'carpet floor', 'carpeted floor',
+    'asphalt ground', 'asphalt road surface', 'polished marble floor',
+    'rough concrete ground', 'textured laminate floor region',
+    'WOODEN_FLOOR', 'stone-tiled floor',
+])
+def test_floor_material_does_not_change_region_routing(label):
+    views, response = evidence()
+    for row in response['parsed']['views']:
+        row['label'] = label
+    assert is_floor_name(label)
+    assert route_floor(views, response)
+
+
+@pytest.mark.parametrize('label', sorted(FLOOR_NAMES))
+def test_historical_floor_names_still_route(label):
+    views, response = evidence()
+    for row in response['parsed']['views']:
+        row['label'] = label
+    assert route_floor(views, response)
+
+
+@pytest.mark.parametrize('label', [
+    'wooden floor scrubber', 'tile floor cleaner', 'vinyl floor mat',
+    'cart floor', 'cabinet floor', 'walkway floor', 'walkway assembly',
+    'concrete floor panel', 'floor of a cart', 'wooden platform',
+    'wooden floor or table', 'floor beside machine', 'unknown floor',
+    'polished textured worn wooden floor', 'wooden floor,', '',
+])
+def test_material_grammar_does_not_admit_equipment_or_ambiguous_regions(label):
+    views, response = evidence()
+    response['parsed']['views'][0]['label'] = label
+    assert not is_floor_name(label)
+    assert not route_floor(views, response)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('role', 'object'), ('role', 'unclear'), ('surface', 'wall'),
+    ('confidence', 'medium'), ('confidence', 'low'),
+])
+def test_recognized_material_does_not_override_negative_evidence(field, value):
+    views, response = evidence()
+    for row in response['parsed']['views']:
+        row['label'] = 'wooden floor'
+    response['parsed']['views'][0][field] = value
+    assert not route_floor(views, response)
 
 
 def test_context_partition_preserves_each_gaussian_and_attribute():

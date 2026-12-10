@@ -18,7 +18,7 @@ import time
 
 import numpy as np
 
-from farm_runtime.instance_bank import filter_instance_bank
+from farm_runtime.instance_bank import validate_instance_bank
 from farm_runtime.native_object_geometry import fit_native_obb
 from farm_runtime.quality.final_geometry import resolve_catalog_file
 from farm_runtime.quality_baseline import describe_file, write_json
@@ -65,7 +65,7 @@ def export(catalog_path, output):
         raise ValueError('native source count mismatch')
     with np.load(bp, allow_pickle=False) as archive:
         bank = {k: archive[k] for k in archive.files}
-    filter_instance_bank(bank, bank['object_ids'], source_count=ply.count)
+    validate_instance_bank(bank, source_count=ply.count)
     if set(bank) != {'object_ids', 'indptr', 'indices', 'confidence', 'timestamp_support'}:
         raise ValueError('unrecognized native bank attributes; cannot drop or misalign them')
     result = deepcopy(catalog)
@@ -123,7 +123,7 @@ def export(catalog_path, output):
             row['support_cleanup'] = dict(removed_gaussians=0, reason=decision['reason'], needs_review=True)
         audit.append(record)
     retained, removed_bank = subset_bank(bank, keep), subset_bank(bank, ~keep)
-    filter_instance_bank(retained, retained['object_ids'], source_count=ply.count)
+    validate_instance_bank(retained, source_count=ply.count)
     # Make ancillary bank references unambiguous when this catalog moves.
     for row in result['objects']:
         alternative = row.get('alternative_scope')

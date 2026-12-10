@@ -1093,6 +1093,11 @@ def main(argv=None):
         parser.error("--settings is required for confirmation stages")
     if not 1 <= args.view_budget <= 16 or not 1 <= args.alternatives <= 16:
         parser.error("view and alternative budgets must be in 1..16")
+    # Older immutable profiles name the proposed native result. A typed,
+    # hash-checked rejection handoff selects the preserved original before any
+    # phase runs or records describe_file(args.native), including lift/finish.
+    from farm_runtime.quality.label_refinement_catalog import effective_native_path
+    args.native = effective_native_path(args.native, args.catalog)
     actions = {
         "settings": prepare_settings,
         "measure": measure,

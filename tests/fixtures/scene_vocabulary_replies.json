@@ -1,0 +1,1578 @@
+{
+  "schema": "farm.scene-vocabulary-replay-fixtures.v1",
+  "cases": [
+    {
+      "case": "reported_failure_batch_00",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 0,\n      \"objects\": [\n        \"person\"\n      ],\n      \"structures\": [\n        \"pavement\",\n        \"grass\"\n      ]\n    },\n    {\n      \"image_id\": 21,\n      \"objects\": [\n        \"tree\"\n      ],\n      \"structures\": [\n        \"sky\"\n      ]\n    }\n  ]\n}",
+      "image_ids": [
+        0,
+        21
+      ],
+      "original_parsed": null,
+      "expected_missing_transient_ids": [
+        0,
+        21
+      ],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "person"
+            ],
+            "structures": [
+              "grass",
+              "pavement"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 21,
+            "objects": [
+              "tree"
+            ],
+            "structures": [
+              "sky"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "reported_failure_batch_01",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 41,\n      \"objects\": [\n        \"palm tree\"\n      ],\n      \"structures\": [\n        \"sky\"\n      ]\n    },\n    {\n      \"image_id\": 62,\n      \"objects\": [\n        \"plant\",\n        \"stone\"\n      ],\n      \"structures\": [\n        \"grass\",\n        \"pavement\",\n        \"wall\"\n      ]\n    }\n  ]\n}",
+      "image_ids": [
+        41,
+        62
+      ],
+      "original_parsed": null,
+      "expected_missing_transient_ids": [
+        41,
+        62
+      ],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 41,
+            "objects": [
+              "palm tree"
+            ],
+            "structures": [
+              "sky"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 62,
+            "objects": [
+              "plant",
+              "stone"
+            ],
+            "structures": [
+              "grass",
+              "pavement",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "reported_failure_batch_02",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 83,\n      \"objects\": [\n        \"tree\"\n      ],\n      \"structures\": [\n        \"sky\"\n      ]\n    },\n    {\n      \"image_id\": 104,\n      \"objects\": [\n        \"shoe\",\n        \"leg\"\n      ],\n      \"structures\": [\n        \"pavement\",\n        \"grass\"\n      ],\n      \"transient\": [\n        \"person\"\n      ]\n    }\n  ]\n}",
+      "image_ids": [
+        83,
+        104
+      ],
+      "original_parsed": null,
+      "expected_missing_transient_ids": [
+        83
+      ],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 83,
+            "objects": [
+              "tree"
+            ],
+            "structures": [
+              "sky"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 104,
+            "objects": [
+              "leg",
+              "shoe"
+            ],
+            "structures": [
+              "grass",
+              "pavement"
+            ],
+            "transient": [
+              "person"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case": "reported_failure_batch_03",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 124,\n      \"objects\": [],\n      \"structures\": [\n        \"paved surface\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 145,\n      \"objects\": [],\n      \"structures\": [\n        \"tree\",\n        \"sky\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        124,
+        145
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 124,
+            "objects": [],
+            "structures": [
+              "paved surface"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 145,
+            "objects": [],
+            "structures": [
+              "sky",
+              "tree"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 124,
+            "objects": [],
+            "structures": [
+              "paved surface"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 145,
+            "objects": [],
+            "structures": [
+              "sky",
+              "tree"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_fresh_batch_00",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 0,\n      \"objects\": [\n        \"ladder\",\n        \"cart\",\n        \"bucket\",\n        \"cone\",\n        \"box\",\n        \"wooden plank\",\n        \"metal sheet\",\n        \"sawhorse\",\n        \"scaffolding\",\n        \"tool\",\n        \"pipe\",\n        \"wire\",\n        \"light fixture\",\n        \"vent\",\n        \"ceiling panel\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"floor\",\n        \"ceiling\",\n        \"window frame\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 7,\n      \"objects\": [\n        \"ladder\",\n        \"cone\",\n        \"truck\",\n        \"scaffolding\",\n        \"window frame\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"floor\",\n        \"ceiling\",\n        \"window\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        0,
+        7
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "box",
+              "bucket",
+              "cart",
+              "ceiling panel",
+              "cone",
+              "ladder",
+              "light fixture",
+              "metal sheet",
+              "pipe",
+              "sawhorse",
+              "scaffolding",
+              "tool",
+              "vent",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window frame"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 7,
+            "objects": [
+              "cone",
+              "ladder",
+              "scaffolding",
+              "truck",
+              "window frame"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "box",
+              "bucket",
+              "cart",
+              "ceiling panel",
+              "cone",
+              "ladder",
+              "light fixture",
+              "metal sheet",
+              "pipe",
+              "sawhorse",
+              "scaffolding",
+              "tool",
+              "vent",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window frame"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 7,
+            "objects": [
+              "cone",
+              "ladder",
+              "scaffolding",
+              "truck",
+              "window frame"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_fresh_batch_01",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 13,\n      \"objects\": [\n        \"cone\",\n        \"barrier\",\n        \"scaffold\",\n        \"fence\",\n        \"pipe\",\n        \"wire\",\n        \"box\",\n        \"pallet\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 20,\n      \"objects\": [\n        \"box\",\n        \"pallet\",\n        \"pipe\",\n        \"wire\",\n        \"fence\",\n        \"box\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        13,
+        20
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 13,
+            "objects": [
+              "barrier",
+              "box",
+              "cone",
+              "fence",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 20,
+            "objects": [
+              "box",
+              "fence",
+              "pallet",
+              "pipe",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 13,
+            "objects": [
+              "barrier",
+              "box",
+              "cone",
+              "fence",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 20,
+            "objects": [
+              "box",
+              "fence",
+              "pallet",
+              "pipe",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_fresh_batch_02",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 27,\n      \"objects\": [\n        \"scissor lift\",\n        \"ladder\",\n        \"wooden plank\",\n        \"concrete pillar\",\n        \"wall panel\",\n        \"electrical conduit\",\n        \"wire\",\n        \"light fixture\",\n        \"sign\",\n        \"tool\",\n        \"board\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 34,\n      \"objects\": [\n        \"cone\",\n        \"barrier\",\n        \"tool\",\n        \"door\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        27,
+        34
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 27,
+            "objects": [
+              "board",
+              "concrete pillar",
+              "electrical conduit",
+              "ladder",
+              "light fixture",
+              "scissor lift",
+              "sign",
+              "tool",
+              "wall panel",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 34,
+            "objects": [
+              "barrier",
+              "cone",
+              "door",
+              "tool"
+            ],
+            "structures": [
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 27,
+            "objects": [
+              "board",
+              "concrete pillar",
+              "electrical conduit",
+              "ladder",
+              "light fixture",
+              "scissor lift",
+              "sign",
+              "tool",
+              "wall panel",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 34,
+            "objects": [
+              "barrier",
+              "cone",
+              "door",
+              "tool"
+            ],
+            "structures": [
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_fresh_batch_03",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 40,\n      \"objects\": [\n        \"scissor lift\",\n        \"laser level\",\n        \"tripod\",\n        \"concrete block\",\n        \"pipe\",\n        \"wire\",\n        \"window\",\n        \"doorway\",\n        \"scaffolding\",\n        \"tool\",\n        \"bag\",\n        \"box\",\n        \"concrete floor\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"column\",\n        \"beam\"\n      ],\n      \"transient\": [\n        \"person\"\n      ]\n    },\n    {\n      \"image_id\": 47,\n      \"objects\": [\n        \"helmet\",\n        \"goggles\",\n        \"vest\",\n        \"hoodie\",\n        \"window\",\n        \"scaffolding\",\n        \"box\",\n        \"concrete floor\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\"\n      ],\n      \"transient\": [\n        \"person\"\n      ]\n    }\n  ]\n}",
+      "image_ids": [
+        40,
+        47
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 40,
+            "objects": [
+              "bag",
+              "box",
+              "concrete block",
+              "concrete floor",
+              "doorway",
+              "laser level",
+              "pipe",
+              "scaffolding",
+              "scissor lift",
+              "tool",
+              "tripod",
+              "window",
+              "wire"
+            ],
+            "structures": [
+              "beam",
+              "ceiling",
+              "column",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          },
+          {
+            "image_id": 47,
+            "objects": [
+              "box",
+              "concrete floor",
+              "goggles",
+              "helmet",
+              "hoodie",
+              "scaffolding",
+              "vest",
+              "window"
+            ],
+            "structures": [
+              "ceiling",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 40,
+            "objects": [
+              "bag",
+              "box",
+              "concrete block",
+              "concrete floor",
+              "doorway",
+              "laser level",
+              "pipe",
+              "scaffolding",
+              "scissor lift",
+              "tool",
+              "tripod",
+              "window",
+              "wire"
+            ],
+            "structures": [
+              "beam",
+              "ceiling",
+              "column",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          },
+          {
+            "image_id": 47,
+            "objects": [
+              "box",
+              "concrete floor",
+              "goggles",
+              "helmet",
+              "hoodie",
+              "scaffolding",
+              "vest",
+              "window"
+            ],
+            "structures": [
+              "ceiling",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_prior_batch_00",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 0,\n      \"objects\": [\n        \"ladder\",\n        \"cart\",\n        \"bucket\",\n        \"cone\",\n        \"box\",\n        \"wooden plank\",\n        \"metal sheet\",\n        \"sawhorse\",\n        \"scaffolding\",\n        \"tool\",\n        \"pipe\",\n        \"wire\",\n        \"light fixture\",\n        \"vent\",\n        \"ceiling panel\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"floor\",\n        \"ceiling\",\n        \"window frame\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 7,\n      \"objects\": [\n        \"ladder\",\n        \"cone\",\n        \"truck\",\n        \"scaffolding\",\n        \"window frame\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"floor\",\n        \"ceiling\",\n        \"window\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        0,
+        7
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "box",
+              "bucket",
+              "cart",
+              "ceiling panel",
+              "cone",
+              "ladder",
+              "light fixture",
+              "metal sheet",
+              "pipe",
+              "sawhorse",
+              "scaffolding",
+              "tool",
+              "vent",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window frame"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 7,
+            "objects": [
+              "cone",
+              "ladder",
+              "scaffolding",
+              "truck",
+              "window frame"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "box",
+              "bucket",
+              "cart",
+              "ceiling panel",
+              "cone",
+              "ladder",
+              "light fixture",
+              "metal sheet",
+              "pipe",
+              "sawhorse",
+              "scaffolding",
+              "tool",
+              "vent",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window frame"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 7,
+            "objects": [
+              "cone",
+              "ladder",
+              "scaffolding",
+              "truck",
+              "window frame"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall",
+              "window"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_prior_batch_01",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 13,\n      \"objects\": [\n        \"cone\",\n        \"barrier\",\n        \"scaffold\",\n        \"fence\",\n        \"pipe\",\n        \"wire\",\n        \"box\",\n        \"pallet\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 20,\n      \"objects\": [\n        \"box\",\n        \"pallet\",\n        \"pipe\",\n        \"wire\",\n        \"fence\",\n        \"box\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        13,
+        20
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 13,
+            "objects": [
+              "barrier",
+              "box",
+              "cone",
+              "fence",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 20,
+            "objects": [
+              "box",
+              "fence",
+              "pallet",
+              "pipe",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 13,
+            "objects": [
+              "barrier",
+              "box",
+              "cone",
+              "fence",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 20,
+            "objects": [
+              "box",
+              "fence",
+              "pallet",
+              "pipe",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_prior_batch_02",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 27,\n      \"objects\": [\n        \"scissor lift\",\n        \"ladder\",\n        \"wooden plank\",\n        \"concrete pillar\",\n        \"wall panel\",\n        \"electrical conduit\",\n        \"wire\",\n        \"light fixture\",\n        \"sign\",\n        \"tool\",\n        \"board\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 34,\n      \"objects\": [\n        \"cone\",\n        \"barrier\",\n        \"tool\",\n        \"door\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        27,
+        34
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 27,
+            "objects": [
+              "board",
+              "concrete pillar",
+              "electrical conduit",
+              "ladder",
+              "light fixture",
+              "scissor lift",
+              "sign",
+              "tool",
+              "wall panel",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 34,
+            "objects": [
+              "barrier",
+              "cone",
+              "door",
+              "tool"
+            ],
+            "structures": [
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 27,
+            "objects": [
+              "board",
+              "concrete pillar",
+              "electrical conduit",
+              "ladder",
+              "light fixture",
+              "scissor lift",
+              "sign",
+              "tool",
+              "wall panel",
+              "wire",
+              "wooden plank"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 34,
+            "objects": [
+              "barrier",
+              "cone",
+              "door",
+              "tool"
+            ],
+            "structures": [
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "knaack_prior_batch_03",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 40,\n      \"objects\": [\n        \"scissor lift\",\n        \"laser level\",\n        \"tripod\",\n        \"concrete block\",\n        \"pipe\",\n        \"wire\",\n        \"window\",\n        \"doorway\",\n        \"scaffolding\",\n        \"tool\",\n        \"bag\",\n        \"box\",\n        \"concrete floor\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"column\",\n        \"beam\"\n      ],\n      \"transient\": [\n        \"person\"\n      ]\n    },\n    {\n      \"image_id\": 47,\n      \"objects\": [\n        \"helmet\",\n        \"goggles\",\n        \"vest\",\n        \"hoodie\",\n        \"window\",\n        \"scaffolding\",\n        \"box\",\n        \"concrete floor\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\"\n      ],\n      \"transient\": [\n        \"person\"\n      ]\n    }\n  ]\n}",
+      "image_ids": [
+        40,
+        47
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 40,
+            "objects": [
+              "bag",
+              "box",
+              "concrete block",
+              "concrete floor",
+              "doorway",
+              "laser level",
+              "pipe",
+              "scaffolding",
+              "scissor lift",
+              "tool",
+              "tripod",
+              "window",
+              "wire"
+            ],
+            "structures": [
+              "beam",
+              "ceiling",
+              "column",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          },
+          {
+            "image_id": 47,
+            "objects": [
+              "box",
+              "concrete floor",
+              "goggles",
+              "helmet",
+              "hoodie",
+              "scaffolding",
+              "vest",
+              "window"
+            ],
+            "structures": [
+              "ceiling",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 40,
+            "objects": [
+              "bag",
+              "box",
+              "concrete block",
+              "concrete floor",
+              "doorway",
+              "laser level",
+              "pipe",
+              "scaffolding",
+              "scissor lift",
+              "tool",
+              "tripod",
+              "window",
+              "wire"
+            ],
+            "structures": [
+              "beam",
+              "ceiling",
+              "column",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          },
+          {
+            "image_id": 47,
+            "objects": [
+              "box",
+              "concrete floor",
+              "goggles",
+              "helmet",
+              "hoodie",
+              "scaffolding",
+              "vest",
+              "window"
+            ],
+            "structures": [
+              "ceiling",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case": "industrial_prior_batch_00",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 0,\n      \"objects\": [\n        \"cart\",\n        \"box\",\n        \"pipe\",\n        \"wheeled cart\",\n        \"metal frame\",\n        \"conveyor belt\",\n        \"ceiling light\",\n        \"floor marking\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 12,\n      \"objects\": [\n        \"cart\",\n        \"box\",\n        \"pipe\",\n        \"wheeled cart\",\n        \"metal frame\",\n        \"conveyor belt\",\n        \"ceiling light\",\n        \"floor marking\",\n        \"sign\",\n        \"container\",\n        \"tool\",\n        \"fixture\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        0,
+        12
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "box",
+              "cart",
+              "ceiling light",
+              "conveyor belt",
+              "floor marking",
+              "metal frame",
+              "pipe",
+              "wheeled cart"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 12,
+            "objects": [
+              "box",
+              "cart",
+              "ceiling light",
+              "container",
+              "conveyor belt",
+              "fixture",
+              "floor marking",
+              "metal frame",
+              "pipe",
+              "sign",
+              "tool",
+              "wheeled cart"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "box",
+              "cart",
+              "ceiling light",
+              "conveyor belt",
+              "floor marking",
+              "metal frame",
+              "pipe",
+              "wheeled cart"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 12,
+            "objects": [
+              "box",
+              "cart",
+              "ceiling light",
+              "container",
+              "conveyor belt",
+              "fixture",
+              "floor marking",
+              "metal frame",
+              "pipe",
+              "sign",
+              "tool",
+              "wheeled cart"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "industrial_prior_batch_01",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 25,\n      \"objects\": [\n        \"light fixture\",\n        \"conveyor belt\",\n        \"pallet\",\n        \"cart\",\n        \"tool\",\n        \"sign\",\n        \"container\",\n        \"tool cart\",\n        \"forklift\",\n        \"scaffold\",\n        \"wire\",\n        \"pipe\",\n        \"metal beam\",\n        \"ceiling panel\",\n        \"floor\",\n        \"wall\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": [\n        \"person\"\n      ]\n    },\n    {\n      \"image_id\": 37,\n      \"objects\": [\n        \"light fixture\",\n        \"conveyor belt\",\n        \"pallet\",\n        \"cart\",\n        \"tool\",\n        \"sign\",\n        \"container\",\n        \"tool cart\",\n        \"forklift\",\n        \"scaffold\",\n        \"wire\",\n        \"pipe\",\n        \"metal beam\",\n        \"ceiling panel\",\n        \"floor\",\n        \"wall\"\n      ],\n      \"structures\": [\n        \"ceiling\",\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": [\n        \"person\"\n      ]\n    }\n  ]\n}",
+      "image_ids": [
+        25,
+        37
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 25,
+            "objects": [
+              "cart",
+              "ceiling panel",
+              "container",
+              "conveyor belt",
+              "floor",
+              "forklift",
+              "light fixture",
+              "metal beam",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "sign",
+              "tool",
+              "tool cart",
+              "wall",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          },
+          {
+            "image_id": 37,
+            "objects": [
+              "cart",
+              "ceiling panel",
+              "container",
+              "conveyor belt",
+              "floor",
+              "forklift",
+              "light fixture",
+              "metal beam",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "sign",
+              "tool",
+              "tool cart",
+              "wall",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 25,
+            "objects": [
+              "cart",
+              "ceiling panel",
+              "container",
+              "conveyor belt",
+              "floor",
+              "forklift",
+              "light fixture",
+              "metal beam",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "sign",
+              "tool",
+              "tool cart",
+              "wall",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          },
+          {
+            "image_id": 37,
+            "objects": [
+              "cart",
+              "ceiling panel",
+              "container",
+              "conveyor belt",
+              "floor",
+              "forklift",
+              "light fixture",
+              "metal beam",
+              "pallet",
+              "pipe",
+              "scaffold",
+              "sign",
+              "tool",
+              "tool cart",
+              "wall",
+              "wire"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": [
+              "person"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case": "industrial_prior_batch_02",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 50,\n      \"objects\": [\n        \"conveyor belt\",\n        \"cart\",\n        \"container\",\n        \"tool\",\n        \"sign\",\n        \"ladder\",\n        \"pipe\",\n        \"wire\",\n        \"light fixture\",\n        \"safety vest\",\n        \"glove\",\n        \"hat\",\n        \"shoe\",\n        \"tool box\",\n        \"screwdriver\",\n        \"wrench\",\n        \"measuring tape\",\n        \"tape measure\",\n        \"pencil\",\n        \"pen\",\n        \"notebook\",\n        \"clipboard\",\n        \"marker\",\n        \"paper\",\n        \"plastic bag\",\n        \"metal rod\",\n        \"metal plate\",\n        \"metal frame\",\n        \"metal mesh\",\n        \"metal cage\",\n        \"metal shelf\",\n        \"metal rack\",\n        \"metal container\",\n        \"metal box\",\n        \"metal tray\",\n        \"metal bin\",\n        \"metal cart\",\n        \"metal pallet\",\n        \"metal pipe\",\n        \"metal pipe rack\",\n        \"metal pipe holder\",\n        \"metal pipe clamp\",\n        \"metal pipe bracket\",\n        \"metal pipe support\",\n        \"metal pipe fitting\",\n        \"metal pipe joint\",\n        \"metal pipe connector\",\n        \"metal pipe adapter\",\n        \"metal pipe elbow\",\n        \"metal pipe tee\",\n        \"metal pipe reducer\",\n        \"metal pipe coupling\",\n        \"metal pipe flange\",\n        \"metal pipe nut\",\n        \"metal pipe bolt\",\n        \"metal pipe screw\",\n        \"metal pipe washer\",\n        \"metal pipe gasket\",\n        \"metal pipe seal\",\n        \"metal pipe clamp\",\n        \"metal pipe bracket\",\n        \"metal pipe support\",\n        \"metal pipe fitting\",\n        \"metal pipe joint\",\n        \"metal pipe connector\",\n        \"metal pipe adapter\",\n        \"metal pipe elbow\",\n        \"metal pipe tee\",\n        \"metal pipe reducer\",\n        \"metal pipe coupling\",\n        \"metal pipe flange\",\n        \"metal pipe nut\",\n        \"metal pipe bolt\",\n        \"metal pipe screw\",\n        \"metal pipe washer\",\n        \"metal pipe gasket\",\n        \"metal pipe seal\",\n        \"metal pipe clamp\",\n        \"metal pipe bracket\",\n        \"metal pipe support\",\n        \"metal pipe fitting\",\n        \"metal pipe joint\",\n        \"metal pipe connector\",\n        \"metal pipe adapter\",\n        \"metal pipe elbow\",\n        \"metal pipe tee\",\n        \"metal pipe reducer\",\n        \"metal pipe coupling\",\n        \"metal pipe flange\",\n        \"metal pipe nut\",\n        \"metal pipe bolt\",\n        \"metal pipe screw\",\n        \"metal pipe washer\",\n        \"metal pipe gasket\",\n        \"metal pipe seal\",\n        \"metal pipe clamp\",\n        \"metal pipe bracket\",\n        \"metal pipe support\",\n        \"metal pipe fitting\",\n        \"metal pipe joint\",\n        \"metal pipe connector\",\n        \"metal pipe adapter\",\n        \"metal pipe elbow\",\n        \"metal pipe tee\",\n        \"metal pipe reducer\",\n        \"metal pipe coupling\",\n        \"metal pipe flange\",\n        \"metal pipe nut\",\n        \"metal pipe bolt\",\n        \"metal pipe screw\",\n        \"metal pipe washer\",\n        \"metal pipe gasket\",\n        \"metal pipe seal\",\n        \"metal pipe clamp\",\n        \"metal pipe bracket\",\n        \"metal pipe support\",\n        \"metal pipe fitting\",\n        \"metal pipe joint\",\n        \"metal pipe connector\",\n       ",
+      "image_ids": [
+        50,
+        62
+      ],
+      "original_parsed": null,
+      "expected_missing_transient_ids": [],
+      "expected_accepted": false,
+      "expected_normalized": null
+    },
+    {
+      "case": "industrial_prior_batch_03",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 75,\n      \"objects\": [\n        \"light fixture\",\n        \"conveyor belt\",\n        \"metal frame\",\n        \"wire\",\n        \"plastic component\",\n        \"cart\",\n        \"pallet\",\n        \"container\",\n        \"tool\",\n        \"sign\",\n        \"machine\",\n        \"pipe\",\n        \"screw\",\n        \"bolt\",\n        \"wire\",\n        \"metal rod\",\n        \"metal bracket\",\n        \"metal shelf\",\n        \"metal cage\",\n        \"metal rack\",\n        \"metal beam\",\n        \"metal plate\",\n        \"metal frame\",\n        \"metal grid\",\n        \"metal structure\",\n        \"metal support\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n        \"metal frame\",\n",
+      "image_ids": [
+        75,
+        87
+      ],
+      "original_parsed": null,
+      "expected_missing_transient_ids": [],
+      "expected_accepted": false,
+      "expected_normalized": null
+    },
+    {
+      "case": "playroom_prior_batch_00",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 0,\n      \"objects\": [\n        \"monitor\",\n        \"keyboard\",\n        \"mouse\",\n        \"bookshelf\",\n        \"book\",\n        \"pencil case\",\n        \"paper\",\n        \"sticker\",\n        \"light switch\",\n        \"door frame\",\n        \"door\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"ceiling\",\n        \"floor\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 31,\n      \"objects\": [\n        \"light fixture\",\n        \"staircase\",\n        \"handrail\",\n        \"newel post\",\n        \"wall\",\n        \"ceiling\"\n      ],\n      \"structures\": [\n        \"staircase\",\n        \"wall\",\n        \"ceiling\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        0,
+        31
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "book",
+              "bookshelf",
+              "door",
+              "door frame",
+              "keyboard",
+              "light switch",
+              "monitor",
+              "mouse",
+              "paper",
+              "pencil case",
+              "sticker"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 31,
+            "objects": [
+              "ceiling",
+              "handrail",
+              "light fixture",
+              "newel post",
+              "staircase",
+              "wall"
+            ],
+            "structures": [
+              "ceiling",
+              "staircase",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 0,
+            "objects": [
+              "book",
+              "bookshelf",
+              "door",
+              "door frame",
+              "keyboard",
+              "light switch",
+              "monitor",
+              "mouse",
+              "paper",
+              "pencil case",
+              "sticker"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 31,
+            "objects": [
+              "ceiling",
+              "handrail",
+              "light fixture",
+              "newel post",
+              "staircase",
+              "wall"
+            ],
+            "structures": [
+              "ceiling",
+              "staircase",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "playroom_prior_batch_01",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 61,\n      \"objects\": [\n        \"bookshelf\",\n        \"wardrobe\",\n        \"computer monitor\",\n        \"keyboard\",\n        \"stack of books\",\n        \"file folder\",\n        \"box\",\n        \"sticker\",\n        \"stroller\",\n        \"cabinet\",\n        \"pipe\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"ceiling\",\n        \"floor\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 92,\n      \"objects\": [\n        \"rug\",\n        \"toy letters\",\n        \"toy truck\",\n        \"toy cups\",\n        \"pillow\",\n        \"cabinet\"\n      ],\n      \"structures\": [\n        \"floor\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        61,
+        92
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 61,
+            "objects": [
+              "bookshelf",
+              "box",
+              "cabinet",
+              "computer monitor",
+              "file folder",
+              "keyboard",
+              "pipe",
+              "stack of books",
+              "sticker",
+              "stroller",
+              "wardrobe"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 92,
+            "objects": [
+              "cabinet",
+              "pillow",
+              "rug",
+              "toy cups",
+              "toy letters",
+              "toy truck"
+            ],
+            "structures": [
+              "floor"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 61,
+            "objects": [
+              "bookshelf",
+              "box",
+              "cabinet",
+              "computer monitor",
+              "file folder",
+              "keyboard",
+              "pipe",
+              "stack of books",
+              "sticker",
+              "stroller",
+              "wardrobe"
+            ],
+            "structures": [
+              "ceiling",
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 92,
+            "objects": [
+              "cabinet",
+              "pillow",
+              "rug",
+              "toy cups",
+              "toy letters",
+              "toy truck"
+            ],
+            "structures": [
+              "floor"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "playroom_prior_batch_02",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 123,\n      \"objects\": [\n        \"bookshelf\",\n        \"curtain\",\n        \"sticker\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"ceiling\",\n        \"door frame\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 154,\n      \"objects\": [\n        \"stroller\",\n        \"sticker\",\n        \"thermostat\",\n        \"socket\"\n      ],\n      \"structures\": [\n        \"wall\",\n        \"floor\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        123,
+        154
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 123,
+            "objects": [
+              "bookshelf",
+              "curtain",
+              "sticker"
+            ],
+            "structures": [
+              "ceiling",
+              "door frame",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 154,
+            "objects": [
+              "socket",
+              "sticker",
+              "stroller",
+              "thermostat"
+            ],
+            "structures": [
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 123,
+            "objects": [
+              "bookshelf",
+              "curtain",
+              "sticker"
+            ],
+            "structures": [
+              "ceiling",
+              "door frame",
+              "wall"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 154,
+            "objects": [
+              "socket",
+              "sticker",
+              "stroller",
+              "thermostat"
+            ],
+            "structures": [
+              "floor",
+              "wall"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "playroom_prior_batch_03",
+      "raw": "{\n  \"views\": [\n    {\n      \"image_id\": 184,\n      \"objects\": [\n        \"toy telephone\",\n        \"abacus\",\n        \"toy car\",\n        \"toy truck\",\n        \"alphabet mat\",\n        \"colorful rug\",\n        \"stroller\",\n        \"yellow ball\",\n        \"book\",\n        \"circular toy\",\n        \"red beanbag\"\n      ],\n      \"structures\": [\n        \"wooden floor\",\n        \"door\",\n        \"wall\"\n      ],\n      \"transient\": []\n    },\n    {\n      \"image_id\": 215,\n      \"objects\": [\n        \"helmet\"\n      ],\n      \"structures\": [\n        \"staircase\",\n        \"wooden railing\",\n        \"wall\"\n      ],\n      \"transient\": []\n    }\n  ]\n}",
+      "image_ids": [
+        184,
+        215
+      ],
+      "original_parsed": {
+        "views": [
+          {
+            "image_id": 184,
+            "objects": [
+              "abacus",
+              "alphabet mat",
+              "book",
+              "circular toy",
+              "colorful rug",
+              "red beanbag",
+              "stroller",
+              "toy car",
+              "toy telephone",
+              "toy truck",
+              "yellow ball"
+            ],
+            "structures": [
+              "door",
+              "wall",
+              "wooden floor"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 215,
+            "objects": [
+              "helmet"
+            ],
+            "structures": [
+              "staircase",
+              "wall",
+              "wooden railing"
+            ],
+            "transient": []
+          }
+        ]
+      },
+      "expected_missing_transient_ids": [],
+      "expected_accepted": true,
+      "expected_normalized": {
+        "views": [
+          {
+            "image_id": 184,
+            "objects": [
+              "abacus",
+              "alphabet mat",
+              "book",
+              "circular toy",
+              "colorful rug",
+              "red beanbag",
+              "stroller",
+              "toy car",
+              "toy telephone",
+              "toy truck",
+              "yellow ball"
+            ],
+            "structures": [
+              "door",
+              "wall",
+              "wooden floor"
+            ],
+            "transient": []
+          },
+          {
+            "image_id": 215,
+            "objects": [
+              "helmet"
+            ],
+            "structures": [
+              "staircase",
+              "wall",
+              "wooden railing"
+            ],
+            "transient": []
+          }
+        ]
+      }
+    }
+  ]
+}

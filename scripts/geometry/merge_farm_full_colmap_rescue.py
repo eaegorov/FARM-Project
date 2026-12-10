@@ -95,22 +95,6 @@ def _link_file(source: Path, destination: Path) -> None:
         shutil.copy2(resolved, destination)
 
 
-def _link_mask_tree(source_root: Path, destination_root: Path) -> int:
-    root = source_root.resolve(strict=True)
-    count = 0
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink():
-            raise ValueError(f"mask tree contains a symlink: {path}")
-        if path.is_dir():
-            continue
-        if not path.is_file() or path.suffix.lower() != ".npz":
-            raise ValueError(f"mask tree contains an unexpected file: {path}")
-        relative = path.relative_to(root)
-        _link_file(path, destination_root / relative)
-        count += 1
-    return count
-
-
 def _relative_artifact(path_text: str, manifest_path: Path, output: Path) -> str:
     source = (manifest_path.parent / path_text).resolve(strict=True)
     return os.path.relpath(source, output).replace(os.sep, "/")

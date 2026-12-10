@@ -57,22 +57,6 @@ def _stable_remap(values: object, old_to_new: Sequence[int], field: str) -> list
     return result
 
 
-def _mask_path(
-    mask_root: Path, object_id: int, observation: Mapping[str, Any]
-) -> Path:
-    basename = Path(str(observation.get("path") or "")).name
-    if not basename or basename in {".", ".."}:
-        raise ValueError("duplicate-view mask observation has no safe basename")
-    path = (mask_root / f"object_{object_id:06d}" / basename).resolve(strict=True)
-    if not path.is_file() or not path.is_relative_to(mask_root):
-        raise ValueError("duplicate-view mask artifact escapes the source mask root")
-    return path
-
-
-def _mask_sha(mask_root: Path, object_id: int, observation: Mapping[str, Any]) -> str:
-    return _sha256(_mask_path(mask_root, object_id, observation))
-
-
 def _canonical_mask_basename(original: str, image_id: int) -> str:
     match = re.fullmatch(
         r"img_[0-9]+(?P<tail>_(?:det_[0-9]+|assembly)[.]npz)", original

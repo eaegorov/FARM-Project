@@ -102,18 +102,6 @@ def _safe_json_loads(raw_text: str) -> tuple[Any, bool]:
         return None, False
 
 
-def _coerce_bool_or_false(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized == "true":
-            return True
-        if normalized == "false":
-            return False
-    return False
-
-
 def _normalize_text(value: Any, *, lower: bool = True) -> str:
     text = str(value or "").strip()
     text = re.sub(r"\s+", " ", text)

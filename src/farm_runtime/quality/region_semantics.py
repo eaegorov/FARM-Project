@@ -16,7 +16,7 @@ import time
 import numpy as np
 from PIL import Image
 from farm_runtime.angular_discovery import rotate_image
-from farm_runtime.instance_bank import filter_instance_bank
+from farm_runtime.instance_bank import validate_instance_bank
 from farm_runtime.quality.final_geometry import resolve_catalog_file
 from farm_runtime.quality.mask_refinement import checked_file
 from farm_runtime.quality.native_observations import load_prepared
@@ -29,6 +29,38 @@ MINIMUM_IMAGE_FRACTION = 0.15
 FLOOR_NAMES = frozenset({'floor', 'concrete floor', 'floor surface', 'ground',
                         'concrete ground', 'warehouse floor', 'factory floor',
                         'floor region', 'concrete floor region', 'road surface'})
+# The free-text description is a contradiction guard, not a material selector.
+# Keep this grammar bounded: equipment names such as "floor scrubber" and
+# "cart floor" must not pass merely because the structured answer says floor.
+FLOOR_MODIFIERS = frozenset({
+    'wood', 'wooden', 'hardwood', 'laminate', 'tile', 'tiled', 'ceramic',
+    'stone', 'marble', 'granite', 'concrete', 'cement', 'vinyl', 'linoleum',
+    'carpet', 'carpeted', 'asphalt', 'brick', 'paved', 'unpaved', 'earthen',
+    'dirt', 'gravel', 'bare', 'painted', 'polished', 'textured', 'rough',
+    'smooth', 'worn', 'dirty', 'wet', 'dry', 'indoor', 'outdoor', 'interior',
+    'exterior', 'industrial', 'warehouse', 'factory',
+})
+
+
+def is_floor_name(label):
+    if not isinstance(label, str) or len(label) > 120:
+        return False
+    name = ' '.join(label.casefold().replace('_', ' ').replace('-', ' ').split())
+    if name in FLOOR_NAMES:
+        return True
+    words = name.split()
+    # Only material/appearance/location modifiers preceding the surface noun
+    # are allowed. Unknown or compound object names remain unclassified.
+    for noun in (('floor',), ('ground',), ('floor', 'surface'),
+                 ('floor', 'region'), ('ground', 'surface'),
+                 ('ground', 'region'), ('road', 'surface')):
+        modifiers = words[:-len(noun)]
+        if (tuple(words[-len(noun):]) == noun and 1 <= len(modifiers) <= 3
+                and all(word in FLOOR_MODIFIERS for word in modifiers)):
+            return True
+    return False
+
+
 PROMPT = '''Inspect only the visible selected photograph pixels in each image. Gray is hidden background, not a physical material. These are two independent views of a candidate region; do not assume the region is an object. Name the actual selected region, not a nearby object excluded from it. Judge each image separately. Use building_surface only for visible floor, wall, ceiling or ground, not a mounted device, sign, cabinet, container, equipment, tabletop or walkway assembly. If uncertain use unclear. Never infer a whole object from a selected patch of floor beside it. Return ONLY JSON: {"views":[{"image_id":integer,"label":"short English name of selected region","role":"object|building_surface|unclear","surface":"floor|wall|ceiling|ground|none","confidence":"high|medium|low","reason":"one short sentence about selected visible pixels"}, ...]}. Include exactly the supplied image IDs. No old labels are provided.'''
 
 
@@ -69,7 +101,7 @@ def route_floor(views, response):
         return False
     return all(v['role'] == 'building_surface' and v['surface'] in ('floor','ground')
                and v['confidence'] == 'high'
-               and ' '.join(v['label'].casefold().replace('_', ' ').split()) in FLOOR_NAMES
+               and is_floor_name(v['label'])
                for v in parsed['views'])
 
 
@@ -139,7 +171,7 @@ def export(catalog_path, model_path, output):
         raise ValueError('development catalog required')
     bp=resolve_catalog_file(catalog['native_mask_bank'],catalog_path)
     with np.load(bp,allow_pickle=False) as data:bank={k:data[k] for k in data.files}
-    filter_instance_bank(bank,bank['object_ids'],source_count=catalog['source_gaussian_count'])
+    validate_instance_bank(bank,source_count=catalog['source_gaussian_count'])
     if set(bank)!={'object_ids','indptr','indices','confidence','timestamp_support'}:
         raise ValueError('unrecognized native bank columns')
     result=deepcopy(catalog);reviews=[];routed=[];reviewer=None

@@ -161,3 +161,58 @@ def test_supported_missing_body_can_grow_beyond_source_boundary():
         result["metrics"]["complete"]["expansion"]["beyond_source_boundary_pixels"] > 0
     )
     assert result["metrics"]["complete"]["expansion"]["unexplained_fraction"] == 0
+
+
+def test_background_gain_cannot_justify_deleting_an_unobserved_object_part():
+    fg = np.zeros((40, 40), np.float32)
+    bg = np.zeros_like(fg)
+    fg[10:20, 10:25] = 1
+    bg[20:24, 10:25] = 1
+    source = (fg + bg) > 0
+    source[2:10, 10:25] = True  # No other-view evidence about this part.
+    clean_core = fg > 0
+    before = source.copy()
+    result = choose_proposal(dict(source=source, core=clean_core), fg, bg)
+    assert result["decision"] == "unsupported_contraction"
+    assert result["selected"] is None
+    assert result["metrics"]["core"]["foreground_recall"] == 1
+    assert result["metrics"]["core"]["background_fraction"] == 0
+    assert result["metrics"]["core"]["contraction"]["unexplained_fraction"] > .5
+    np.testing.assert_array_equal(source, before)
+    np.testing.assert_array_equal(clean_core, fg > 0)
+
+
+def test_negative_evidence_allows_the_same_contraction_without_source_restoration():
+    fg = np.zeros((40, 40), np.float32)
+    bg = np.zeros_like(fg)
+    fg[10:20, 10:25] = 1
+    bg[2:10, 10:25] = 1
+    bg[20:24, 10:25] = 1
+    source = (fg + bg) > 0
+    result = choose_proposal(dict(source=source, core=fg > 0), fg, bg)
+    assert result["selected"] == "core"
+    assert result["metrics"]["core"]["contraction"]["unexplained_fraction"] == 0
+
+
+def test_growth_does_not_license_unsupported_deletion_elsewhere():
+    fg = np.zeros((40, 40), np.float32)
+    fg[10:30, 10:30] = 1
+    source = fg > 0
+    source[25:30] = False
+    source[2:10, 10:30] = True
+    result = choose_proposal(dict(source=source, replacement=fg > 0), fg, np.zeros_like(fg))
+    assert result["metrics"]["replacement"]["expansion"]["supported"]
+    assert result["decision"] == "unsupported_contraction"
+    assert result["selected"] is None
+
+
+def test_small_boundary_change_is_not_misrepresented_as_unknown_interior_removal():
+    from farm_runtime.quality.native_refinement import contraction_evidence
+
+    proposed = np.zeros((20, 20), bool)
+    proposed[5:15, 5:15] = True
+    source = proposed.copy()
+    source[4, 5:15] = True
+    result = contraction_evidence(proposed, source, np.zeros(source.shape, np.float32))
+    assert result["supported"]
+    assert result["beyond_candidate_boundary_pixels"] == 0

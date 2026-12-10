@@ -14,7 +14,7 @@ import time
 
 import numpy as np
 
-from farm_runtime.instance_bank import filter_instance_bank
+from farm_runtime.instance_bank import validate_instance_bank
 from farm_runtime.native_object_geometry import NATIVE_YAW_POLICY, propose_native_yaw
 from farm_runtime.quality.mask_refinement import checked_file
 from farm_runtime.quality_baseline import describe_file, write_json
@@ -79,7 +79,7 @@ def export(catalog_path, output, world_up):
     with np.load(bank_path, allow_pickle=False) as raw:
         bank = {k: raw[k] for k in raw.files}
     # Validate ownership without normalizing or rewriting the actual bank.
-    filter_instance_bank(bank, bank["object_ids"], source_count=ply.count)
+    validate_instance_bank(bank, source_count=ply.count)
     positions = {int(g): i for i, g in enumerate(bank["object_ids"])}
     object_ids = [o["object_id"] for o in catalog["objects"]]
     if len(set(object_ids)) != len(object_ids):

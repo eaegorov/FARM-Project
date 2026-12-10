@@ -1695,11 +1695,11 @@ def compile_plan(args):
             [selection, revised_native, source_catalog, source_masks], "geometry")
         stages[-1]["outputs"].extend([
             f"{prefix}/catalog/manifest.json", f"{prefix}/catalog/object_masks.npz",
-            f"{prefix}/catalog/raw_object_masks.npz"])
+            f"{prefix}/catalog/raw_object_masks.npz", f"{prefix}/catalog/effective_native.json"])
         artifacts.update(
             source_label_catalog=source_catalog, label_refinement=selection,
             catalog=f"{prefix}/catalog/catalog.json", native_masks=f"{prefix}/catalog/object_masks.npz")
-        final_native = revised_native
+        final_native = f"{prefix}/catalog/effective_native.json"
     if confirm_surface:
         prefix = f"{q}/surface_confirmation"
         source_catalog = artifacts["catalog"]
