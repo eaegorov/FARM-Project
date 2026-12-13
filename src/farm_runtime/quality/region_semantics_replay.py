@@ -216,10 +216,9 @@ def export(request_path, output):
         for key in ("indices", "confidence", "timestamp_support"):
             if not np.array_equal(bank[key][a:b], target[key][c:d]):
                 raise ValueError("routing changed a membership or its row attributes")
-    context_rows = [dict(object_id=obj["object_id"], role="scene_surface_hypothesis",
-                         label="floor region", caption="The selected region covers part of the floor.",
-                         physical_role_validated=False, prior_object_record=deepcopy(obj),
-                         native_gaussians=obj["native_gaussians"])
+    by_id = {row['object_id']: row for row in audits}
+    context_rows = [regions.context_record(obj, regions.confirmed_surface(
+                        by_id[obj['object_id']]['views'], by_id[obj['object_id']]['response']))
                     for obj in result["objects"] if obj["object_id"] in routed]
     for obj in result["objects"]:
         if obj["object_id"] not in routed and obj.get("alternative_scope"):

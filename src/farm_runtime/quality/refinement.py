@@ -731,10 +731,14 @@ def scope_context_image(row, *, context_scale=None):
 
 
 def review_image(
-    image, row, *, semantic_only=False, scope=False, context=None, mask_appearance=False
+    image, row, *, semantic_only=False, scope=False, context=None, mask_appearance=False,
+    compact_panels=False,
 ):
     """Build the requested visual evidence without fabricated mask candidates."""
     from farm_runtime.quality.mask_refinement import checked_file
+
+    if compact_panels and not (scope and mask_appearance and context is not None):
+        raise ValueError('compact panels require source context and masked RGB scope')
 
     with np.load(checked_file(row["masks"]), allow_pickle=False) as archive:
         arrays = {key: archive[key] for key in archive.files}
@@ -765,6 +769,18 @@ def review_image(
             target_panel = silhouette
             target_title = "MASK DIAGRAM: WHITE = TARGET"
         panels = [(photo, "PHOTO: APPEARANCE"), (target_panel, target_title)]
+        if compact_panels:
+            if not mask_appearance or context is None:
+                raise ValueError('compact panels require source context and masked RGB')
+            panels = [(context, 'PHOTO CONTEXT'), (target_panel, 'MASKED PHOTO')]
+            canvas = Image.new('RGB', (768, 410), '#111827')
+            draw = ImageDraw.Draw(canvas)
+            for col, (tile, title) in enumerate(panels):
+                tile = ImageOps.contain(tile, (372, 372), method=Image.Resampling.LANCZOS)
+                canvas.paste(tile, (col * 384 + (384 - tile.width) // 2,
+                                   32 + (372 - tile.height) // 2))
+                draw.text((col * 384 + 8, 8), title, fill='white')
+            return canvas
         if context is not None:
             panels.insert(0, (context, "SCENE CONTEXT: TARGET LOCATION"))
         canvas = Image.new("RGB", (520 * len(panels), 550), "#111827")
@@ -820,6 +836,7 @@ def vlm(args):
     from farm_runtime.quality.mask_refinement import checked_file
     from farm_runtime.semantic_refinement import (
         LocalObjectReviewer,
+        retry_invalid_answer,
         select_review_views,
         REVIEW_PROMPT,
         SEMANTIC_PROMPT,
@@ -827,13 +844,22 @@ def vlm(args):
         validate_scope,
         APPEARANCE_PROMPT,
         MASKED_APPEARANCE_PROMPT,
+        COMPACT_MASKED_APPEARANCE_PROMPT,
         validate_appearance,
+        validate_semantics,
+        validate_review,
     )
 
     proposals = json.loads(args.proposals.read_text())
     scope = getattr(args, "scope", False)
     appearance = getattr(args, "compact_semantics", False)
     mask_appearance = getattr(args, "mask_appearance", False)
+    compact_panels = getattr(args, 'compact_panels', False)
+    batch_size = getattr(args, 'vlm_batch_size', 1)
+    if type(batch_size) is not int or not 1 <= batch_size <= 8:
+        raise ValueError('VLM batch size must be an integer in 1..8')
+    if compact_panels and not (appearance and mask_appearance):
+        raise ValueError('compact panels require masked compact semantics')
     if mask_appearance and not appearance:
         raise ValueError("masked appearance requires --compact-semantics")
     scope_input = scope or appearance
@@ -851,7 +877,8 @@ def vlm(args):
             "scope/appearance review requires development-only spatial-group evidence"
         )
     prompt = (
-        (MASKED_APPEARANCE_PROMPT if mask_appearance else APPEARANCE_PROMPT)
+        (COMPACT_MASKED_APPEARANCE_PROMPT if compact_panels else
+         MASKED_APPEARANCE_PROMPT if mask_appearance else APPEARANCE_PROMPT)
         if appearance
         else (
             SCOPE_PROMPT
@@ -894,6 +921,7 @@ def vlm(args):
                 semantic_only=args.semantic_only,
                 scope=scope_input,
                 mask_appearance=mask_appearance,
+                compact_panels=compact_panels,
                 context=(
                     scope_context_image(row, context_scale=context_scale)
                     if contextual
@@ -912,30 +940,33 @@ def vlm(args):
     torch.cuda.synchronize()
     load_seconds = time.monotonic() - before_load
     results = []
-    for object_id, chosen, images, sheets in prepared:
+    validator = (validate_appearance if appearance else validate_scope) if scope_input else (
+        validate_semantics if args.semantic_only else validate_review)
+    max_tokens = (180 if appearance else 768) if scope_input else 500
+    for offset in range(0, len(prepared), batch_size):
+        chunk = prepared[offset:offset + batch_size]
         torch.cuda.reset_peak_memory_stats()
-        image_ids = [r["image_id"] for r in chosen]
-        response = (
-            model.ask(
-                prompt,
-                images,
-                image_ids,
-                validate_appearance if appearance else validate_scope,
-                max_new_tokens=180 if appearance else 768,
+        requests = [
+            dict(prompt=prompt, images=images, image_ids=[r['image_id'] for r in chosen])
+            for _, chosen, images, _ in chunk]
+        if batch_size == 1:
+            request = requests[0]
+            responses = [model.ask(prompt, request['images'], request['image_ids'], validator,
+                                   max_new_tokens=max_tokens) if scope_input else
+                         model.review(request['images'], request['image_ids'],
+                                      semantic_only=args.semantic_only)]
+        else:
+            responses = model.ask_many(requests, validator, max_new_tokens=max_tokens)
+        for request, (object_id, chosen, images, sheets), response in zip(requests, chunk, responses, strict=True):
+            response = retry_invalid_answer(model, request, response, validator, max_new_tokens=max_tokens)
+            result = dict(
+                object_id=object_id, **response, sheets=sheets,
+                evidence_timestamps=[r["timestamp"] for r in chosen],
+                peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
             )
-            if scope_input
-            else model.review(images, image_ids, semantic_only=args.semantic_only)
-        )
-        result = dict(
-            object_id=object_id,
-            **response,
-            sheets=sheets,
-            evidence_timestamps=[r["timestamp"] for r in chosen],
-            peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
-        )
-        results.append(result)
-        write_json(args.output / f"object_{object_id:06d}.json", result)
-        print(json.dumps(dict(object_id=object_id, response=response)), flush=True)
+            results.append(result)
+            write_json(args.output / f"object_{object_id:06d}.json", result)
+            print(json.dumps(dict(object_id=object_id, response=response)), flush=True)
     write_json(
         args.output / "manifest.json",
         dict(
@@ -957,9 +988,14 @@ def vlm(args):
             model_config=describe_file(args.model / "config.json"),
             prompt=describe_file(args.output / "prompt.txt"),
             model_load_seconds=load_seconds,
+            model_reused=bool(getattr(model, 'cache_hit', False)),
+            backend=getattr(model, 'backend', 'hf'),
+            runtime_options=getattr(model, 'runtime_options', {}),
             scene_context_included=contextual,
             context_scale=context_scale,
             masked_target_rgb=mask_appearance,
+            vlm_batch_size=batch_size,
+            compact_panels=compact_panels,
             physical_scope_assessed=False if appearance else None,
             total_seconds=time.monotonic() - started,
             human_labels_in_prompt=False,
@@ -1045,6 +1081,8 @@ def main(argv=None):
         action="store_true",
         help="Show actual target RGB on neutral gray instead of the binary diagram (compact mode)",
     )
+    p.add_argument('--vlm-batch-size', type=int, default=1)
+    p.add_argument('--compact-panels', action='store_true')
     p.set_defaults(func=vlm)
     args = parser.parse_args(argv)
     if args.output.exists():

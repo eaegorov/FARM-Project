@@ -10,6 +10,62 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 
+def float32_enclosing_comparison_bounds(lower, upper):
+    """Represent x32 >= lower64 and x32 <= upper64 exactly in float32.
+
+    Round lower upward and upper downward to the next representable values;
+    ordinary float32 casts alone can change membership at a boundary.
+    """
+    lower, upper = np.asarray(lower, np.float64), np.asarray(upper, np.float64)
+    if lower.shape != (3,) or upper.shape != (3,) or not np.isfinite([lower, upper]).all():
+        raise ValueError('finite three-dimensional bounds required')
+    with np.errstate(over='ignore', under='ignore'):
+        lo, hi = lower.astype(np.float32), upper.astype(np.float32)
+        lo = np.where(lo.astype(np.float64) < lower, np.nextafter(lo, np.float32(np.inf)), lo)
+        hi = np.where(hi.astype(np.float64) > upper, np.nextafter(hi, np.float32(-np.inf)), hi)
+    return lo, hi
+
+
+class CandidateSpatialIndex:
+    """One index for immutable original-row positions during a lift invocation."""
+
+    def __init__(self, means, *, device='cpu'):
+        self.source = np.asarray(means)
+        self.tree = cKDTree(self.source, compact_nodes=False, balanced_tree=False, copy_data=False)
+        if device not in ('cpu', 'cuda'):
+            raise ValueError('CPU or CUDA candidate index required')
+        self.device = device
+        self._device_source = None
+        if device == 'cuda':
+            if self.source.dtype != np.float32:
+                raise ValueError('CUDA candidate index requires exact float32 source')
+            import torch
+            self._device_source = torch.as_tensor(self.source, device='cuda')
+
+    def radius(self, centre, radius):
+        return np.asarray(self.tree.query_ball_point(centre, radius, workers=-1), dtype=np.int64)
+
+    def surface_bounds(self, lower, upper):
+        """Conservative CPU sphere or exact CUDA AABB; final gates are unchanged."""
+        lower, upper = np.asarray(lower, np.float64), np.asarray(upper, np.float64)
+        if lower.shape != (3,) or upper.shape != (3,) or not np.isfinite([lower, upper]).all():
+            raise ValueError('finite three-dimensional bounds required')
+        if np.any(lower > upper):
+            return np.zeros(0, np.int64)
+        if self.device == 'cuda':
+            import torch
+            lo, hi = float32_enclosing_comparison_bounds(lower, upper)
+            with torch.no_grad():
+                inside = ((self._device_source >= torch.as_tensor(lo, device='cuda'))
+                          & (self._device_source <= torch.as_tensor(hi, device='cuda'))).all(dim=1)
+                return torch.where(inside)[0].cpu().numpy()
+        centre = lower + (upper - lower) * .5
+        half = np.maximum(upper - centre, centre - lower)
+        radius = np.linalg.norm(half)
+        radius += 8 * np.finfo(float).eps * max(1., radius, float(np.max(np.abs(centre))))
+        return self.radius(centre, radius)
+
+
 def backproject_mask_surface(mask, depth, K, pose, *, stride, depth_min, depth_max):
     """Return metric surface samples and a bound for the skipped pixel spacing."""
     mask = np.asarray(mask, dtype=bool)
@@ -34,7 +90,8 @@ def backproject_mask_surface(mask, depth, K, pose, *, stride, depth_min, depth_m
     y, x = y[keep], x[keep]
     z = depth[y, x].astype(np.float64)
     camera = np.column_stack(
-        ((x - K[0, 2]) * z / K[0, 0], (y - K[1, 2]) * z / K[1, 1], z)
+        ((x + 0.5 - K[0, 2]) * z / K[0, 0],
+         (y + 0.5 - K[1, 2]) * z / K[1, 1], z)
     )
     world = camera @ pose[:3, :3].T + pose[:3, 3]
     max_depth = float(z.max()) if z.size else 0.0
@@ -54,6 +111,7 @@ def surface_candidate_indices(
     surface_tolerance,
     voxel_size=0.01,
     chunk_size=250_000,
+    spatial_index=None,
 ):
     """Find source Gaussian centers near observed surfaces, with scale allowance.
 
@@ -85,13 +143,28 @@ def surface_candidate_indices(
     tree = cKDTree(seeds[np.sort(keep)])
     tolerance = surface_tolerance + np.sqrt(3.0) * voxel_size
     upper = tolerance + radius_multiplier * maximum_radius
+    lower_bound = np.nextafter(seeds.min(axis=0) - upper, -np.inf)
+    upper_bound = np.nextafter(seeds.max(axis=0) + upper, np.inf)
+    if spatial_index is not None:
+        if spatial_index.source is not means:
+            raise ValueError('spatial index must bind the same immutable source positions')
+        pool = np.sort(spatial_index.surface_bounds(lower_bound, upper_bound))
+    else:
+        pool = np.arange(len(means), dtype=np.int64)
     selected = []
-    for start in range(0, len(means), chunk_size):
-        end = min(start + chunk_size, len(means))
-        local = np.flatnonzero(opacities[start:end] >= minimum_opacity)
-        if not local.size:
+    distance_queries = 0
+    for start in range(0, len(pool), chunk_size):
+        ids = pool[start:start + chunk_size]
+        ids = ids[opacities[ids] >= minimum_opacity]
+        if not len(ids):
             continue
-        ids = start + local
+        if not np.isfinite(means[ids]).all():
+            raise ValueError('finite source positions required')
+        inside = np.all((means[ids] >= lower_bound) & (means[ids] <= upper_bound), axis=1)
+        ids = ids[inside]
+        if not len(ids):
+            continue
+        distance_queries += len(ids)
         distance, _ = tree.query(
             means[ids], k=1, distance_upper_bound=upper, workers=-1
         )
@@ -103,4 +176,6 @@ def surface_candidate_indices(
         "voxel_seeds": len(keep),
         "surface_tolerance_m": float(tolerance),
         "maximum_search_radius_m": float(upper),
+        "distance_queries": distance_queries,
+        "spatial_index_reused": spatial_index is not None,
     }

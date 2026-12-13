@@ -39,7 +39,26 @@ def bounded_groups(geometry, budget, timestamp_counts=None):
     return [g["id"] for g in ordered[:budget]], [g["id"] for g in ordered[budget:]]
 
 
-def prepare_inputs(rgbd, output):
+def capture_partition(index, exclude_capture_ids):
+    """Resolve exclusions using physical identity only; never inspect eval RGB."""
+    if not isinstance(exclude_capture_ids, (list, tuple)) or any(
+        not isinstance(value, str) or not value or value != value.strip()
+        for value in exclude_capture_ids
+    ):
+        raise ValueError("capture IDs must be nonempty strings with preserved leading zeros")
+    excluded = set(exclude_capture_ids)
+    if not excluded:
+        return dict(excluded_capture_ids=[], heldout_timestamps=[])
+    times = {str(f["timestamp_ns"]) for f in index["frames"]
+             if str(f["frame_id"]) in excluded}
+    # All aliases/lenses/virtual views of the same physical time stay together.
+    excluded |= {str(f["frame_id"]) for f in index["frames"]
+                 if str(f["timestamp_ns"]) in times}
+    return dict(excluded_capture_ids=sorted(excluded),
+                heldout_timestamps=sorted(times, key=int))
+
+
+def prepare_inputs(rgbd, output, exclude_capture_ids=()):
     index, prep = read(rgbd / "frames.json"), read(rgbd / "prep_summary.json")
     if (
         prep.get("status") != "complete"
@@ -53,10 +72,12 @@ def prepare_inputs(rgbd, output):
         if g["trusted"]
         for n in g["source_images"]
     }
+    partition = capture_partition(index, exclude_capture_ids)
+    excluded = set(partition["excluded_capture_ids"])
     sources = {}
     for frame in index["frames"]:
         name = frame["source_image"]
-        if name not in trusted:
+        if name not in trusted or str(frame["frame_id"]) in excluded:
             continue
         if name in sources:
             raise ValueError("unique registered source images required")
@@ -87,12 +108,14 @@ def prepare_inputs(rgbd, output):
             timestamps=sorted({r["timestamp"] for r in sources.values()}),
             frames=describe_file(rgbd / "frames.json"),
             prep_summary=describe_file(rgbd / "prep_summary.json"),
+            **(dict(capture_partition=partition) if excluded else {}),
             test_opened=False,
         ),
     )
 
 
-def union_vocabulary(scene, core, output, *, maximum_terms=80, ensure_person=False):
+def union_vocabulary(scene, core, output, *, maximum_terms=80, ensure_person=False,
+                     vocabulary_profile="legacy"):
     document = read(scene)
     if document.get("reserved_test_opened") is not False:
         raise ValueError("development scene vocabulary required")
@@ -101,6 +124,18 @@ def union_vocabulary(scene, core, output, *, maximum_terms=80, ensure_person=Fal
             x.strip().lower() for x in core.read_text().splitlines() if x.strip()
         )
     )
+    if vocabulary_profile not in ("legacy", "v2"):
+        raise ValueError("unknown vocabulary profile")
+    def object_term(term):
+        if vocabulary_profile == "legacy":
+            return True
+        from farm_runtime.quality.region_semantics import is_building_surface_name
+        return term not in {
+            "floor", "wall", "ceiling", "ground", "roof", "road", "pavement", "asphalt",
+            "driveway", "facade", "building", "alley", "avenue", "window", "door",
+            "grass", "conifer", "pine", "battleship", "army tank", "badlands", "chalet", "baozi", "amethyst",
+        } and not any(is_building_surface_name(term, surface) for surface in ("floor", "wall", "ceiling"))
+    terms = [term for term in terms if object_term(term)]
     if type(maximum_terms) is not int or not 1 <= maximum_terms <= 2048:
         raise ValueError("vocabulary budget must be in 1..2048")
     if ensure_person and "person" not in terms:
@@ -109,7 +144,7 @@ def union_vocabulary(scene, core, output, *, maximum_terms=80, ensure_person=Fal
         raise ValueError("bounded core vocabulary must include person")
     counts = document["categories"]["objects"]
     extras = sorted(
-        (x for x in counts if x not in terms), key=lambda x: (-counts[x], x)
+        (x for x in counts if x not in terms and object_term(x)), key=lambda x: (-counts[x], x)
     )
     omitted = extras[maximum_terms - len(terms) :]
     terms = sorted(terms + extras[: maximum_terms - len(terms)])
@@ -126,6 +161,9 @@ def union_vocabulary(scene, core, output, *, maximum_terms=80, ensure_person=Fal
             omitted_scene_terms=omitted,
             terms=len(terms),
             maximum_terms=maximum_terms,
+            **(dict(vocabulary_profile=vocabulary_profile,
+                    omitted_context_terms=sorted(x for x in counts if not object_term(x)))
+               if vocabulary_profile != "legacy" else {}),
             query_roles={
                 term: sorted(
                     role
@@ -624,6 +662,11 @@ def segment(args):
 def native(args):
     from farm_runtime.quality import native_observations
 
+    prefetch_settings = getattr(args, 'prefetch_confirmation_settings', None)
+    if prefetch_settings:
+        import os
+        if os.environ.get('FARM_PROCESS_MODEL_CACHE') != '1':
+            raise ValueError('confirmation prefetch requires an opted-in persistent process')
     geometry = read(args.geometry)
     context = []
     if getattr(args, "separate_scene_surfaces", False):
@@ -673,7 +716,11 @@ def native(args):
             "--output",
             str(args.output),
             *[x for g in chosen for x in ("--group-id", str(g))],
+            *(['--prepared-input', str(args.prepared_input)]
+              if getattr(args, 'prepared_input', None) else []),
             *[x for p in supplements for x in ("--recovery-supplement", str(p))],
+            *(["--exclude-capture-ids", *args.exclude_capture_ids]
+              if getattr(args, "exclude_capture_ids", []) else []),
             *(
                 ["--recovery-validation", str(recovery_validation)]
                 if recovery_validation
@@ -704,6 +751,18 @@ def native(args):
             scene_completeness_claimed=False,
         ),
     )
+    if prefetch_settings:
+        from types import SimpleNamespace
+        from farm_runtime.quality.confirmation_views import settings_for
+        from farm_runtime.quality.confirmation_prefetch import start
+        native_manifest = read(args.output / 'input/manifest.json')
+        settings = settings_for(SimpleNamespace(settings=prefetch_settings,
+                                               view_budget=16), native_manifest)
+        result = start(settings['colmap_model'],
+                       settings['preparation_config']['meters_per_scene_unit'])
+        write_json(args.output / 'confirmation_prefetch.json',
+                   dict(settings=describe_file(prefetch_settings), **result,
+                        cpu_only=True, rgb_decoded=0, ownership_changed=False))
 
 
 def apply_refinement(args):
@@ -820,6 +879,8 @@ def semantics(args):
         ]
     )
     previous_stage = getattr(args, "retain_stage", None)
+    if previous_stage and getattr(args, "mask_appearance", False):
+        raise ValueError("masked appearance requires a fresh review rather than retained annotations")
     if previous_stage:
         from farm_runtime.quality.semantic_refresh import refresh_appearance
 
@@ -838,6 +899,10 @@ def semantics(args):
                 "--model",
                 str(args.model),
                 "--compact-semantics",
+                *(["--mask-appearance"] if getattr(args, "mask_appearance", False) else []),
+                *(['--compact-panels'] if getattr(args, 'compact_panels', False) else []),
+                *(['--vlm-batch-size', str(getattr(args, 'vlm_batch_size', 1))]
+                  if getattr(args, 'vlm_batch_size', 1) != 1 else []),
                 "--views",
                 "2",
                 "--output",
@@ -903,12 +968,34 @@ def compile_plan(args):
     if type(confirm_surface) is not bool:
         raise ValueError("surface confirmation flag must be boolean")
     confirm_surface = confirm_surface or confirmation_settings is not None
+    prefetch_confirmation = getattr(args, 'prefetch_confirmation', False)
+    if type(prefetch_confirmation) is not bool or (
+            prefetch_confirmation and confirmation_settings is None):
+        raise ValueError('confirmation prefetch requires explicit confirmation settings')
+    incremental_confirmation = getattr(args, 'incremental_confirmation', False)
+    if type(incremental_confirmation) is not bool or (incremental_confirmation and not confirm_surface):
+        raise ValueError('incremental confirmation requires surface confirmation')
     confirmation_views = getattr(args, "confirmation_views", 16)
     surface_candidate_pool = getattr(args, "surface_candidate_pool", "weak")
+    surface_evidence_pool = getattr(args, 'surface_evidence_pool', 'weak')
+    if surface_evidence_pool not in ('weak', 'source-conflicts') or (
+            surface_evidence_pool != 'weak' and not confirm_surface):
+        raise ValueError('source-conflict evidence pool requires surface confirmation')
+    independent_reobservation = getattr(args, 'surface_reobservation', False)
+    if type(independent_reobservation) is not bool or (independent_reobservation and not confirm_surface):
+        raise ValueError('independent source reobservation requires surface confirmation')
     if surface_candidate_pool not in {"weak", "extended-native"}:
         raise ValueError("unknown surface candidate pool")
     if surface_candidate_pool != "weak" and not confirm_surface:
         raise ValueError("extended native candidates require surface confirmation")
+    source_core_confirmation = getattr(args, 'source_core_confirmation', False)
+    if type(source_core_confirmation) is not bool or (source_core_confirmation and (
+            not confirm_surface or surface_candidate_pool != 'extended-native'
+            or not independent_reobservation)):
+        raise ValueError('source-core confirmation requires independent source reobservation and extended-native candidates')
+    gpu_descriptor_matching = getattr(args, 'gpu_descriptor_matching', False)
+    if type(gpu_descriptor_matching) is not bool or (gpu_descriptor_matching and not confirm_surface):
+        raise ValueError('GPU descriptor matching requires surface confirmation')
     if confirm_surface:
         if detector != "yoloe" or checkpoint is None or whole_objects:
             raise ValueError("surface confirmation requires explicit text YOLOE and preserved identities")
@@ -1018,18 +1105,76 @@ def compile_plan(args):
     if checkpoint is not None and "detector" not in runtimes:
         raise ValueError("modern YOLOE requires an explicit isolated detector runtime")
     root = "${execution_project_root}"
+    native_config = getattr(args, "native_config", None) or f"{root}/configs/quality/native_rendered_v1.json"
+    vocabulary_profile = getattr(args, "vocabulary_profile", "legacy")
+    resolution = getattr(args, "detector_resolution", 640)
+    mask_refiner = getattr(args, "mask_refiner", "none")
+    vlm_batch_size = getattr(args, 'vlm_batch_size', 1)
+    vlm_backend = getattr(args, 'vlm_backend', 'hf')
+    if vlm_backend not in ('hf', 'vllm'):
+        raise ValueError('VLM backend must be hf or vllm')
+    grouped_query_decode = getattr(args, 'grouped_query_decode', False)
+    if type(grouped_query_decode) is not bool or (grouped_query_decode and vlm_backend != 'hf'):
+        raise ValueError('grouped query decode requires the HF backend')
+    compact_panels = getattr(args, 'compact_panels', False)
+    if type(vlm_batch_size) is not int or not 1 <= vlm_batch_size <= 8:
+        raise ValueError('VLM batch size must be an integer in 1..8')
+    if compact_panels and not getattr(args, 'mask_appearance', False):
+        raise ValueError('compact panels require masked appearance')
+    sam2_checkpoint = getattr(args, "sam2_checkpoint", None)
+    sam3_checkpoint = getattr(args, "sam3_checkpoint", None)
+    if vocabulary_profile not in ("legacy", "v2"):
+        raise ValueError("unknown vocabulary profile")
+    if type(resolution) is not int or not 32 <= resolution <= 2048 or resolution % 32:
+        raise ValueError("detector resolution must be a multiple of 32 in 32..2048")
+    from farm_runtime.quality.sam2_mask_decoder import refiner_checkpoint
+    local_refiner = refiner_checkpoint(mask_refiner, sam2_checkpoint, sam3_checkpoint)
+    if detector != "yoloe" and (vocabulary_profile != "legacy" or resolution != 640 or mask_refiner != "none"):
+        raise ValueError("detector resolution/refiner/v2 vocabulary require YOLOE")
+    if vocabulary_profile == "v2" and vocabulary is None:
+        vocabulary = f"{root}/configs/quality/yoloe_object_vocabulary_v2.txt"
+    detector_args = [*(["--detector-resolution", resolution] if resolution != 640 else []),
+                     *(["--mask-refiner", mask_refiner, f"--{mask_refiner}-checkpoint", local_refiner]
+                       if mask_refiner != "none" else [])]
     q = "${run_dir}/quality"
+    reuse_run_caches = getattr(args, 'reuse_run_caches', False)
+    if type(reuse_run_caches) is not bool:
+        raise ValueError('reuse_run_caches must be boolean')
+    runtime_env = dict(FARM_RUN_FINGERPRINT_CACHE=f'{q}/cache/fingerprints',
+                       FARM_TEXT_PE_CACHE=f'{q}/cache/text_pe') if reuse_run_caches else {}
+    runtime_env['FARM_VLM_BACKEND'] = vlm_backend
+    if gpu_descriptor_matching:
+        runtime_env['FARM_GPU_DESCRIPTOR_MATCH'] = '1'
+    if grouped_query_decode:
+        runtime_env['FARM_HF_GROUPED_QUERY_DECODE'] = '1'
     stages = []
     up_args = ["--world-up", *map(str, args.world_up)]
+    excluded_captures = getattr(args, "exclude_capture_ids", [])
+    # Validate the type without opening source images or evaluation data.
+    capture_partition(dict(frames=[]), excluded_captures)
+    exclude_args = (["--exclude-capture-ids", *sorted(set(excluded_captures))]
+                    if excluded_captures else [])
+    if excluded_captures and (
+        retained_primary or retained_adaptive or getattr(args, "refinement_reuse", [])
+    ):
+        raise ValueError("capture holdout requires fresh discovery, not retained/reused observations")
 
     def add(name, action, arguments, output, inputs, runtime="main"):
         previous = stages[-1]["id"] if stages else None
+        runtime_command = list(runtimes[runtime])
+        # A Docker runtime prefix terminates with the image, followed below by
+        # Python's -m command. Forward the same run-local settings explicitly;
+        # Docker does not inherit the host process environment automatically.
+        if (runtime_env and len(runtime_command) >= 3
+                and Path(runtime_command[0]).name == 'docker' and runtime_command[1] == 'run'):
+            runtime_command[-1:-1] = [v for k, value in runtime_env.items()
+                                      for v in ('--env', f'{k}={value}')]
         stages.append(
             dict(
                 id=name,
                 needs=[previous] if previous else [],
                 command=[
-                    *runtimes[runtime],
+                    *runtime_command,
                     "-m",
                     "farm_runtime.cli",
                     "quality",
@@ -1040,6 +1185,7 @@ def compile_plan(args):
                 env={
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "PYTHONPATH": f"{root}/src:{root}",
+                    **runtime_env,
                 },
                 inputs=list(map(str, inputs)),
                 outputs=[output],
@@ -1047,6 +1193,18 @@ def compile_plan(args):
                     *map(str, inputs),
                     "${project_root}/src/farm_runtime/quality",
                     "${project_root}/configs/quality",
+                    "${project_root}/src/farm_runtime/quality_baseline.py",
+                    "${project_root}/src/farm_runtime/file_fingerprints.py",
+                    "${project_root}/src/farm_runtime/binary_morphology.py",
+                    "${project_root}/src/farm_runtime/semantic_refinement.py",
+                    "${project_root}/src/farm_runtime/grouped_query_attention.py",
+                    "${project_root}/src/farm_runtime/vllm_reviewer.py",
+                    "${project_root}/tools/farm_shaper_bridge",
+                    *(["${project_root}/src/farm_runtime/camera_alignment.py",
+                       "${project_root}/src/farm_runtime/input_registration.py"]
+                      if name == 'confirmation_prepare' else []),
+                    *([str(native_config)] if name in ("native", "native_evidence")
+                      and getattr(args, "native_config", None) else []),
                 ],
                 fingerprint_mode="content",
                 timeout_seconds=900,
@@ -1056,7 +1214,7 @@ def compile_plan(args):
     add(
         "quality_inputs",
         "scene-profile",
-        ["inputs", "--rgbd", args.rgbd, "--output", f"{q}/input"],
+        ["inputs", "--rgbd", args.rgbd, *exclude_args, "--output", f"{q}/input"],
         f"{q}/input/plan.json",
         [args.rgbd / "frames.json", args.rgbd / "prep_summary.json"],
     )
@@ -1091,7 +1249,8 @@ def compile_plan(args):
                 else f"{root}/configs/quality/core_vocabulary.txt"
             ),
             *(
-                ["--max-terms", "2048", "--ensure-person"]
+                ["--max-terms", "256" if vocabulary_profile == "v2" else "2048", "--ensure-person",
+                 *(["--vocabulary-profile", vocabulary_profile] if vocabulary_profile != "legacy" else [])]
                 if detector == "yoloe"
                 else []
             ),
@@ -1169,6 +1328,7 @@ def compile_plan(args):
                 *(["--checkpoint", checkpoint] if checkpoint else []),
                 "--confidence",
                 confidence,
+                *detector_args,
                 *up_args,
                 "--output",
                 f"{q}/{name}",
@@ -1179,6 +1339,8 @@ def compile_plan(args):
                 f"{q}/vocabulary/vocabulary.txt",
                 weights,
                 *components,
+                *([local_refiner / "model.safetensors", local_refiner / "config.json", local_refiner / "processor_config.json"]
+                  if mask_refiner == "sam3" else [local_refiner] if local_refiner else []),
                 *(
                     [retained_primary]
                     if name == "initial_segmentation" and retained_primary
@@ -1440,10 +1602,12 @@ def compile_plan(args):
         add(
             "native_evidence", "native-evidence",
             ["--geometry", effective_geometry, "--ply", args.ply,
-             "--config", f"{root}/configs/quality/native_rendered_v1.json",
+             "--config", native_config,
+             *exclude_args,
              *up_args, "--output", f"{q}/native_evidence"],
             anchors, [effective_geometry, args.ply], "geometry",
         )
+        stages[-1]['outputs'].append(f'{q}/native_evidence/input/manifest.json')
     if native_consensus:
         add(
             "native_association", "native-association",
@@ -1453,6 +1617,9 @@ def compile_plan(args):
             [effective_geometry, anchors], "geometry",
         )
         effective_geometry = f"{q}/native_association/manifest.json"
+    prepared_native = (f'{q}/native_evidence/input/manifest.json'
+                       if catalog_identities and not native_consensus and not recovery_validation
+                       else None)
     add(
         "native",
         "scene-profile",
@@ -1460,6 +1627,9 @@ def compile_plan(args):
             "native",
             "--geometry",
             effective_geometry,
+            *(['--prepared-input', prepared_native] if prepared_native else []),
+            *(['--prefetch-confirmation-settings', str(confirmation_settings)]
+              if prefetch_confirmation else []),
             *(
                 ["--recovery-validation", recovery_validation]
                 if recovery_validation
@@ -1468,9 +1638,10 @@ def compile_plan(args):
             "--ply",
             args.ply,
             "--config",
-            f"{root}/configs/quality/native_rendered_v1.json",
+            native_config,
             "--groups",
             args.native_groups,
+            *exclude_args,
             *(["--separate-scene-surfaces"] if separate_surfaces else []),
             "--alternatives",
             args.alternatives,
@@ -1482,6 +1653,8 @@ def compile_plan(args):
         [
             effective_geometry,
             args.ply,
+            *([prepared_native] if prepared_native else []),
+            *([confirmation_settings] if prefetch_confirmation else []),
             *([recovery_validation] if recovery_validation else []),
         ],
         "geometry",
@@ -1596,6 +1769,7 @@ def compile_plan(args):
             args.vlm_model,
             "--groups",
             args.semantic_groups,
+            *(["--mask-appearance"] if getattr(args, "mask_appearance", False) else []),
             "--output",
             f"{q}/semantics",
         ],
@@ -1712,26 +1886,34 @@ def compile_plan(args):
                 [final_native, source_catalog, source_masks])
         common = ["--native", final_native, "--catalog", source_catalog,
                   "--settings", confirmation_settings, "--view-budget", confirmation_views,
-                  "--alternatives", args.alternatives, "--output", prefix]
+                  "--alternatives", args.alternatives, "--output", prefix,
+                  *(['--independent-reobservation'] if independent_reobservation else [])]
         base_inputs = [final_native, source_catalog, source_masks, confirmation_settings]
         phases = [
-            ("measure", "candidates.json", "geometry", []),
+            ("measure", "candidates.json", "geometry",
+             ['--evidence-pool', surface_evidence_pool] if surface_evidence_pool != 'weak' else []),
             ("plan", "camera_plan.json", "geometry", []),
             ("prepare", "preparation_status.json", "geometry", []),
             ("register", "registration_status.json", "geometry", []),
             ("segment", "segmentation_status.json", detector_runtime,
              ["--model-root", model_root, "--checkpoint", checkpoint,
-              "--vocabulary", f"{q}/vocabulary/vocabulary.txt", "--confidence", confidence, *up_args]),
+              "--vocabulary", f"{q}/vocabulary/vocabulary.txt", "--confidence", confidence,
+              *detector_args, *up_args]),
             ("match", "matching.json", "geometry", []),
-            ("lift", "native/manifest.json", "geometry", []),
+            ("lift", "native/manifest.json", "geometry",
+             ['--incremental'] if incremental_confirmation else []),
             ("finish", "catalog/catalog.json", "geometry",
-             ["--candidate-pool", surface_candidate_pool] if surface_candidate_pool != "weak" else []),
+             (["--candidate-pool", surface_candidate_pool] if surface_candidate_pool != "weak" else [])
+             + (['--source-core'] if source_core_confirmation else [])),
         ]
         prior_output = None
         for phase, artifact, runtime, extras in phases:
             stage_inputs = [*base_inputs, *([prior_output] if prior_output else [])]
             if phase == "segment":
-                stage_inputs += [checkpoint, f"{q}/vocabulary/vocabulary.txt"]
+                stage_inputs += [checkpoint, f"{q}/vocabulary/vocabulary.txt",
+                    *([local_refiner / 'model.safetensors', local_refiner / 'config.json',
+                       local_refiner / 'processor_config.json'] if mask_refiner == 'sam3'
+                      else [local_refiner] if local_refiner else [])]
             add(f"confirmation_{phase}", "confirmation-views", [phase, *common, *extras],
                 f"{prefix}/{artifact}", stage_inputs, runtime)
             prior_output = f"{prefix}/{artifact}"
@@ -1780,10 +1962,14 @@ def compile_plan(args):
     clean_remote_support = getattr(args, "clean_remote_support", False)
     if type(clean_remote_support) is not bool or (clean_remote_support and not final_geometry):
         raise ValueError("clean remote support requires final geometry")
+    evidence_cleanup = getattr(args, "evidence_protected_cleanup", False)
+    if type(evidence_cleanup) is not bool or (evidence_cleanup and not clean_remote_support):
+        raise ValueError("evidence protected cleanup requires clean remote support")
     if clean_remote_support:
         source_catalog, source_masks = artifacts["catalog"], artifacts["native_masks"]
         prefix = f"{q}/support_cleanup"
         add("support_cleanup", "clean-native-support", ["--catalog", source_catalog,
+            *(["--protect-evidence"] if evidence_cleanup else []),
             "--output", prefix], f"{prefix}/catalog.json",
             [source_catalog, source_masks, args.ply], "geometry")
         stages[-1]["outputs"].extend([f"{prefix}/object_masks.npz",
@@ -1801,6 +1987,15 @@ def compile_plan(args):
             f"{prefix}/object_masks.npz", f"{prefix}/geometry_review.json"])
         artifacts.update(source_final_geometry_catalog=source_catalog,
                          catalog=f"{prefix}/catalog.json", native_masks=f"{prefix}/object_masks.npz")
+    for stage in stages:
+        if stage['id'] in ('scene_vocabulary', 'appearance'):
+            if vlm_batch_size != 1:
+                stage['command'].extend(['--vlm-batch-size', str(vlm_batch_size)])
+            if stage['id'] == 'appearance' and compact_panels:
+                stage['command'].append('--compact-panels')
+            dependency = f'{root}/src/farm_runtime/semantic_refinement.py'
+            if dependency not in stage['fingerprint_inputs']:
+                stage['fingerprint_inputs'].append(dependency)
     return dict(
         schema_version=1,
         project_root=str(args.project_root),
@@ -1810,6 +2005,10 @@ def compile_plan(args):
         artifacts=artifacts,
         quality_profile=dict(
             schema="farm.bounded-quality-profile.v1",
+            run_caches=dict(enabled=reuse_run_caches, full_sha256='first lookup and final export',
+                            reuse_guard='device/inode/size/mtime/ctime plus fresh sampled SHA256'),
+            vlm=dict(backend=vlm_backend, batch_size=vlm_batch_size, compact_panels=compact_panels,
+                     **(dict(grouped_query_decode=True) if grouped_query_decode else {})),
             budgets=budgets,
             detector=dict(
                 backend=detector,
@@ -1817,14 +2016,26 @@ def compile_plan(args):
                 labels_are_hypotheses=True,
                 association=("geometry_and_native_view_consensus" if native_consensus else "geometry"),
                 visual_features_used=False,
+                **(dict(resolution=resolution) if resolution != 640 else {}),
+                **(dict(mask_refiner=mask_refiner, **{f"{mask_refiner}_checkpoint": str(local_refiner)},
+                        refiner_scope=('initial_adaptive_and_confirmation' if confirm_surface
+                                       else 'initial_and_adaptive_discovery')) if mask_refiner != "none" else {}),
+                **(dict(vocabulary_profile=vocabulary_profile) if vocabulary_profile != "legacy" else {}),
             ),
             catalog_identities=dict(enabled=catalog_identities, original_memberships_preserved=True),
             catalog_observations=dict(enabled=catalog_observations, original_memberships_preserved=True),
             label_refinement=label_refinement,
             final_geometry=dict(enabled=final_geometry, membership_preserved=True),
-            support_cleanup=dict(enabled=clean_remote_support, removed_rows_saved=True),
+            support_cleanup=dict(enabled=clean_remote_support, removed_rows_saved=True,
+                **(dict(evidence_protected=True) if evidence_cleanup else {})),
             region_semantics=dict(enabled=region_semantics, context_masks_preserved=True),
             surface_confirmation=dict(enabled=confirm_surface, candidate_pool=surface_candidate_pool,
+                incremental=incremental_confirmation,
+                **(dict(evidence_pool=surface_evidence_pool) if surface_evidence_pool != 'weak' else {}),
+                **(dict(independent_reobservation=True) if independent_reobservation else {}),
+                **(dict(source_core_corroboration=True) if source_core_confirmation else {}),
+                **(dict(gpu_descriptor_matching=True) if gpu_descriptor_matching else {}),
+                **(dict(cpu_prefetch=True) if prefetch_confirmation else {}),
                 views=confirmation_views if confirm_surface else 0,
                 settings=str(confirmation_settings) if confirmation_settings else None),
             camera_policy=camera_policy,
@@ -1841,6 +2052,8 @@ def compile_plan(args):
                 else {}
             ),
             start="completed registered metric RGBD from existing FARM ingress",
+            **(dict(excluded_capture_ids=sorted(set(excluded_captures)))
+               if excluded_captures else {}),
             refinement=(
                 "bounded other-timestamp crop refinement"
                 if crop_budget
@@ -1893,10 +2106,12 @@ def main(argv=None):
         q.add_argument("--output", type=Path, required=True)
         return q
 
-    command("inputs", ["rgbd"])
+    q = command("inputs", ["rgbd"])
+    q.add_argument("--exclude-capture-ids", nargs="*", default=[])
     q = command("vocabulary", ["scene", "core"])
     q.add_argument("--max-terms", type=int, default=80)
     q.add_argument("--ensure-person", action="store_true")
+    q.add_argument("--vocabulary-profile", choices=("legacy", "v2"), default="legacy")
     q = command("merge")
     q.add_argument("--source", type=Path, action="append", required=True)
     q = command("union", ["primary"])
@@ -1908,6 +2123,9 @@ def main(argv=None):
     q.add_argument("--views", type=int, required=True)
     q.add_argument("--world-up", type=float, nargs=3, required=True)
     q = command("native", ["geometry", "ply", "config"])
+    q.add_argument('--prepared-input', type=Path)
+    q.add_argument('--prefetch-confirmation-settings', type=Path)
+    q.add_argument("--exclude-capture-ids", nargs="*", default=[])
     q.add_argument("--separate-scene-surfaces", action="store_true")
     q.add_argument("--recovery-validation", type=Path)
     q.add_argument("--recovery-supplement", type=Path, action="append", default=[])
@@ -1917,6 +2135,9 @@ def main(argv=None):
     q = command("apply-refinement", ["native", "selection"])
     q.add_argument("--alternatives", type=int, default=16)
     q = command("semantics", ["geometry", "model"])
+    q.add_argument("--mask-appearance", action="store_true")
+    q.add_argument('--vlm-batch-size', type=int, default=1)
+    q.add_argument('--compact-panels', action='store_true')
     q.add_argument(
         "--retain-stage",
         type=Path,
@@ -1925,7 +2146,25 @@ def main(argv=None):
     q.add_argument("--native", type=Path)
     q.add_argument("--groups", type=int, default=64)
     q = command("plan", ["rgbd", "ply", "vlm-model", "project-root", "output-root"])
+    q.add_argument("--exclude-capture-ids", nargs="*", default=[],
+                   help="Exclude complete physical captures before vocabulary/discovery and confirmation")
+    q.add_argument("--native-config", type=Path,
+                   help="Explicit native lifting profile for a new immutable run; default remains v1")
+    q.add_argument("--detector-resolution", type=int, default=640)
+    q.add_argument("--mask-refiner", choices=("none", "sam2", "sam3"), default="none")
+    q.add_argument("--sam2-checkpoint", type=Path)
+    q.add_argument("--sam3-checkpoint", type=Path)
+    q.add_argument("--vocabulary-profile", choices=("legacy", "v2"), default="legacy")
+    q.add_argument("--mask-appearance", action="store_true")
     q.add_argument("--sam-model", type=Path)
+    q.add_argument('--vlm-backend', choices=('hf', 'vllm'), default='hf')
+    q.add_argument('--grouped-query-decode', action='store_true',
+                   help='Use the equivalent efficient-kernel GQA decode layout (HF only)')
+    q.add_argument('--vlm-batch-size', type=int, default=1)
+    q.add_argument('--compact-panels', action='store_true')
+    q.add_argument('--reuse-run-caches', action='store_true',
+                   help='Reuse full large-file hashes and exact text PE within this run')
+    q.add_argument('--incremental-confirmation', action='store_true')
     q.add_argument("--detector", choices=("sam3", "yoloe"), default="sam3")
     q.add_argument(
         "--camera-policy", choices=("legacy", "progressive"), default="legacy"
@@ -1961,15 +2200,27 @@ def main(argv=None):
         help="Review broad source regions; preserve confirmed floor selections as context")
     q.add_argument("--clean-remote-support", action="store_true",
                    help="Remove small remote native islands before final geometry; save rejected rows separately")
+    q.add_argument("--evidence-protected-cleanup", action="store_true",
+                   help="Protect complete multiview-supported components during optional remote cleanup")
     q.add_argument("--final-geometry", action="store_true",
                    help="Refit final observed box yaw after all membership decisions; preserve masks and labels")
     q.add_argument("--surface-confirmation", action="store_true",
                    help="Confirm missing native surface using bounded extra COLMAP views")
     q.add_argument("--confirmation-settings", type=Path,
                    help="Opt in to bounded surface confirmation using the original scene preparation settings")
+    q.add_argument('--prefetch-confirmation', action='store_true',
+                   help='Prefetch COLMAP after native in an opted-in persistent process')
     q.add_argument("--confirmation-views", type=int, default=16)
     q.add_argument("--surface-candidate-pool", choices=("weak", "extended-native"), default="weak",
                    help="Choose proposals admitted to unchanged surface confirmation gates")
+    q.add_argument('--surface-evidence-pool', choices=('weak', 'source-conflicts'), default='weak',
+                   help='Optionally schedule extra source views for contradictory source evidence')
+    q.add_argument('--surface-reobservation', action='store_true',
+                   help='Collect independent source masks with >=6deg parallax, including negative evidence')
+    q.add_argument('--source-core-confirmation', action='store_true',
+                   help='Corroborate source footprints using frozen geometry and background vetoes')
+    q.add_argument('--gpu-descriptor-matching', action='store_true',
+                   help='Use exact bounded integer SIFT distances on CUDA during registration')
     q.add_argument("--runtimes", type=Path)
     q.add_argument("--scene-id", required=True)
     q.add_argument(
@@ -2031,7 +2282,7 @@ def main(argv=None):
     if args.output.exists():
         raise ValueError("new output required")
     if args.phase == "inputs":
-        prepare_inputs(args.rgbd, args.output)
+        prepare_inputs(args.rgbd, args.output, args.exclude_capture_ids)
     elif args.phase == "vocabulary":
         union_vocabulary(
             args.scene,
@@ -2039,6 +2290,7 @@ def main(argv=None):
             args.output,
             maximum_terms=args.max_terms,
             ensure_person=args.ensure_person,
+            vocabulary_profile=args.vocabulary_profile,
         )
     elif args.phase == "merge":
         merge_proposals(args.source, args.output)

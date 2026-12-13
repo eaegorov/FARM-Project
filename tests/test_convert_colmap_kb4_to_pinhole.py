@@ -28,7 +28,70 @@ from convert_colmap_kb4_to_pinhole import (  # noqa: E402
     virtual_pose,
     virtual_rotation,
     Camera,
+    remap_source_images,
 )
+
+
+def _remap_cache_fixture(tmp_path):
+    sparse, images = _write_synthetic_source(tmp_path / "source")
+    model = read_colmap_model(sparse, "text")
+    yy, xx = np.mgrid[0:64, 0:64].astype(np.float32)
+    views = [ViewSpec("center", 0, 0)]
+    maps = {(1, "center"): (xx, yy)}
+    names = {(1, "center"): "center.png", (1, "side"): "side.png"}
+    output, work = tmp_path / "output", tmp_path / "work"
+
+    def run():
+        return remap_source_images(images, output, work, {1: model.images[1]},
+            model.cameras, views, names, maps, "linear", "png", 3, 95, 1)
+
+    return run, views, maps, output, work, images
+
+
+def test_remap_cache_reuses_only_identical_verified_outputs(tmp_path, monkeypatch):
+    run, _, _, output, _, _ = _remap_cache_fixture(tmp_path)
+    first = run()
+    before = (output / "center.png").read_bytes()
+    monkeypatch.setattr(cv2, "imread", lambda *a, **k: pytest.fail("valid cache decoded RGB again"))
+    assert run() == first
+    assert (output / "center.png").read_bytes() == before
+
+
+def test_remap_cache_cannot_reuse_centre_only_for_a_larger_view_set(tmp_path):
+    run, views, maps, output, _, _ = _remap_cache_fixture(tmp_path)
+    assert run()["images_written"] == 1
+    views.append(ViewSpec("side", 40, 0))
+    maps[1, "side"] = maps[1, "center"]
+    assert run()["images_written"] == 2
+    assert (output / "side.png").is_file()
+
+
+@pytest.mark.parametrize("change", ["map", "source", "damaged_output", "legacy_checkpoint"])
+def test_remap_cache_rechecks_maps_source_and_output_content(tmp_path, change):
+    run, _, maps, output, work, images = _remap_cache_fixture(tmp_path)
+    run()
+    path = output / "center.png"
+    original = cv2.imread(str(path))
+    if change == "map":
+        x, y = maps[1, "center"]
+        maps[1, "center"] = (x + 5, y)
+    elif change == "source":
+        assert cv2.imwrite(str(images / "00/000001.png"), np.flipud(original))
+    elif change == "damaged_output":
+        path.write_bytes(b"not an encoded image")
+    else:
+        (work / "image_stats/1.json").write_text(json.dumps([
+            dict(name="center.png", black_ratio=0, border_black_ratio=0)]))
+        path.write_bytes(b"legacy cache does not verify output bytes")
+    run()
+    decoded = cv2.imread(str(path))
+    assert decoded is not None
+    if change in ("map", "source"):
+        assert not np.array_equal(decoded, original)
+    else:
+        assert np.array_equal(decoded, original)
+    cache = json.loads((work / "image_stats/1.json").read_text())
+    assert cache["schema"] == "farm.rgb-remap-cache.v2"
 
 
 def _write_synthetic_source(root: Path) -> tuple[Path, Path]:

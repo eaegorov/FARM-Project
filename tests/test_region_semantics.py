@@ -92,3 +92,48 @@ def test_context_partition_preserves_each_gaussian_and_attribute():
     with pytest.raises(ValueError):partition(cat,bank,{77})
     q=deepcopy(cat);q['objects'][0]['native_gaussians']=1
     with pytest.raises(ValueError):partition(q,bank,{9})
+
+
+@pytest.mark.parametrize('surface,label', [
+    ('wall', 'wall'), ('wall', 'painted concrete wall'), ('wall', 'brick wall surface'),
+    ('ceiling', 'ceiling'), ('ceiling', 'suspended ceiling'), ('ceiling', 'white ceiling region'),
+])
+def test_wall_and_ceiling_need_two_independent_consistent_names(surface, label):
+    from farm_runtime.quality.region_semantics import confirmed_surface, context_record
+    expected = True
+    views, response = evidence()
+    for row in response['parsed']['views']:
+        row.update(surface=surface, label=label)
+    assert route_floor(views, response) is expected
+    if expected:
+        assert confirmed_surface(views, response) == surface
+        obj = dict(object_id=9, native_gaussians=100, label='old label')
+        context = context_record(obj, surface)
+        assert context['label'] == f'{surface} region'
+        assert context['prior_object_record'] == obj
+    response['parsed']['views'][1]['confidence'] = 'medium'
+    assert not route_floor(views, response)
+
+
+@pytest.mark.parametrize('surface,label', [
+    ('wall', 'wall cabinet'), ('wall', 'wall sign'), ('wall', 'wall poster'),
+    ('wall', 'fire extinguisher'), ('wall', 'cabinet wall'), ('wall', 'equipment wall'),
+    ('wall', 'concrete floor'), ('ceiling', 'ceiling fan'), ('ceiling', 'ceiling light'),
+    ('ceiling', 'ceiling mounted air conditioner'), ('ceiling', 'light fixture'),
+    ('ceiling', 'suspended ceiling light'),
+])
+def test_building_surface_role_never_overrides_equipment_or_surface_contradiction(surface, label):
+    views, response = evidence()
+    for row in response['parsed']['views']:
+        row.update(surface=surface, label=label)
+    assert not route_floor(views, response)
+
+
+def test_disagreement_between_wall_and_ceiling_is_unknown():
+    views, response = evidence()
+    response['parsed']['views'][0].update(surface='wall', label='concrete wall')
+    response['parsed']['views'][1].update(surface='ceiling', label='concrete ceiling')
+    assert not route_floor(views, response)
+    for fraction in (float('nan'), float('inf'), -1, 1.1):
+        views[0]['mask_fraction'] = fraction
+        assert not route_floor(views, response)

@@ -25,6 +25,8 @@ def remote_component_mask(
     radii: np.ndarray,
     connection: Mapping[str, Any],
     policy: Mapping[str, Any],
+    *,
+    protected_rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Propose small, distant islands around a dominant connected surface.
 
@@ -37,6 +39,10 @@ def remote_component_mask(
         raise ValueError("aligned N x 3 points and N radii required")
     if not np.isfinite(points).all() or not np.isfinite(radii).all() or np.any(radii < 0):
         raise ValueError("finite points and nonnegative radii required")
+    if protected_rows is not None and (
+        protected_rows.dtype != np.bool_ or protected_rows.shape != (len(points),)
+    ):
+        raise ValueError("one evidence protection boolean per source row required")
     removed = np.zeros(len(points), bool)
     audit = dict(points=len(points), removed=0, reason="too_few_points")
     if len(points) < 2:
@@ -81,6 +87,12 @@ def remote_component_mask(
         & (gap > separation)
     )
     candidates[dominant] = False
+    if protected_rows is not None:
+        supported = np.bincount(labels[protected_rows], minlength=count)
+        protected_components = candidates & (supported == sizes)
+        audit.update(evidence_protected_components=int(protected_components.sum()),
+                     evidence_protected_rows=int(sizes[protected_components].sum()))
+        candidates[protected_components] = False
     proposed = candidates[labels]
     audit.update(
         separation_threshold_m=separation,

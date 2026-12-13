@@ -75,3 +75,68 @@ def test_cleanup_is_explicit_after_assembly_and_before_final_geometry(tmp_path):
     for name in b.keys()-{'support_cleanup'}:assert stages[name]==b[name]
     args.final_geometry=False
     with pytest.raises(ValueError,match='requires final'):compile_plan(args)
+
+
+@pytest.mark.parametrize('bad', [None, 'negative', 'one_capture', 'low_purity', 'partial'])
+def test_evidence_veto_requires_every_row_of_the_remote_component(source, tmp_path, monkeypatch, bad):
+    from farm_runtime.quality import support_cleanup as cleanup
+    cp, bp, catalog = source
+    old_catalog, old_bank = cp.read_bytes(), bp.read_bytes()
+    n = catalog['source_gaussian_count']
+    item = SimpleNamespace(indices=np.arange(n), positive_weight=np.full(n, 2.),
+        negative_weight=np.zeros(n), positive_timestamps=np.full(n, 2), negative_timestamps=np.zeros(n))
+    if bad == 'negative':
+        item.negative_timestamps[105:109] = 1
+    elif bad == 'one_capture':
+        item.positive_timestamps[105:109] = 1
+    elif bad == 'low_purity':
+        item.negative_weight[105:109] = 2
+    elif bad == 'partial':
+        item.positive_timestamps[105] = 0
+    monkeypatch.setattr(cleanup, 'load_cleanup_evidence', lambda *args: ({7: item}, dict(sha256='test-only')))
+    out = tmp_path / 'protected'
+    result = export(cp, out, protect_evidence=True)
+    assert result['removed_gaussians'] == (0 if bad is None else 4)
+    row = result['objects'][0]
+    assert row['evidence_protected_rows'] == (4 if bad is None else 0)
+    assert result['evidence_policy']['all_component_rows_required'] is True
+    with np.load(bp) as original, np.load(out / 'object_masks.npz') as kept, np.load(out / 'removed_masks.npz') as removed:
+        for key in ('indices', 'confidence', 'timestamp_support'):
+            lookup = dict(zip(original['indices'], original[key]))
+            for bank in (kept, removed):
+                np.testing.assert_array_equal(bank[key], [lookup[i] for i in bank['indices']])
+    assert cp.read_bytes() == old_catalog and bp.read_bytes() == old_bank
+
+
+def test_cleanup_never_adds_support_across_aliases():
+    from farm_runtime.quality.support_cleanup import protected_evidence_rows
+    item = SimpleNamespace(indices=np.array([5]), positive_weight=np.array([2.]),
+        negative_weight=np.array([0.]), positive_timestamps=np.array([1]), negative_timestamps=np.array([0]))
+    assert not protected_evidence_rows(np.array([5]), [3, 4], {3: item, 4: item}).any()
+    with pytest.raises(ValueError, match='namespace'):
+        protected_evidence_rows(np.array([5]), [9], {3: item})
+
+
+def test_cleanup_keeps_virtual_passes_separate_and_retains_source_negative_veto():
+    from copy import deepcopy
+    from farm_runtime.quality.support_cleanup import protected_evidence_rows
+    source = SimpleNamespace(indices=np.array([5]), positive_weight=np.array([2.]),
+        negative_weight=np.array([0.]), positive_timestamps=np.array([1]), negative_timestamps=np.array([0]))
+    virtual = deepcopy(source)
+    assert not protected_evidence_rows(np.array([5]), [3], {3: (source, virtual)}).any()
+    virtual.positive_timestamps[:] = 2
+    assert protected_evidence_rows(np.array([5]), [3], {3: (source, virtual)}).all()
+    source.negative_timestamps[:] = 1
+    assert not protected_evidence_rows(np.array([5]), [3], {3: (source, virtual)}).any()
+
+
+def test_evidence_protection_is_explicit_and_requires_cleanup(tmp_path):
+    from test_label_refinement import profile_args
+    args = profile_args(tmp_path)
+    args.evidence_protected_cleanup = True
+    with pytest.raises(ValueError, match='requires clean'):
+        compile_plan(args)
+    args.clean_remote_support = args.final_geometry = True
+    plan = compile_plan(args)
+    stage = next(s for s in plan['pipeline']['stages'] if s['id'] == 'support_cleanup')
+    assert '--protect-evidence' in stage['command']

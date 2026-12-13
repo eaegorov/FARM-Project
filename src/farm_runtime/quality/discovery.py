@@ -22,6 +22,8 @@ from farm_runtime.angular_discovery import (
     upright_quarter_turns,
 )
 from farm_runtime.quality_baseline import describe_file, json_digest, write_json
+
+_INFERENCE_CODE = describe_file(Path(__file__))
 from farm_runtime.quality_benchmark import verify_packet
 
 
@@ -286,13 +288,19 @@ def validate_inference_plan(plan):
 
 
 def infer(
-    plan, output, *, model_root, vocabulary, world_up, checkpoint=None, confidence=0.4
+    plan, output, *, model_root, vocabulary, world_up, checkpoint=None, confidence=0.4,
+    mask_refiner="none", sam2_checkpoint=None, sam3_checkpoint=None, verify_parity=True,
 ):
     import torch
 
     if plan.get("test_opened") is not False or not 0 < confidence < 1:
         raise ValueError("development plan and confidence in (0,1) required")
     validate_inference_plan(plan)
+    if describe_file(Path(__file__)) != _INFERENCE_CODE:
+        raise ValueError("inference code changed since import; start a fresh process")
+    vocabulary_descriptor = describe_file(vocabulary)
+    from farm_runtime.quality.sam2_mask_decoder import refiner_checkpoint
+    local_refiner = refiner_checkpoint(mask_refiner, sam2_checkpoint, sam3_checkpoint)
     torch.manual_seed(20260905)
     started = time.monotonic()
     extra_options = {}
@@ -344,7 +352,16 @@ def infer(
         confidence=confidence,
         extra_options=extra_options,
         predict_call=predict_call,
-    )
+    ) if verify_parity else []
+    refiner = None
+    refiner_load_seconds = 0.0
+    if mask_refiner != "none":
+        from farm_runtime.quality.sam2_mask_decoder import Sam2MaskDecoder, Sam3MaskDecoder
+        tick = time.monotonic()
+        refiner = (Sam2MaskDecoder if mask_refiner == "sam2" else Sam3MaskDecoder)(local_refiner)
+        torch.cuda.synchronize()
+        refiner_load_seconds = time.monotonic() - tick
+        components["mask_refiner"] = refiner.descriptor
     results = []
     for variant in plan["variants"]:
         dest = output / variant["name"]
@@ -423,6 +440,18 @@ def infer(
                 **extra_options,
             )[0]
             masks = pred.farm_mask_logits
+            refinement_audit = None
+            if refiner is not None and masks is not None:
+                # Person exclusion retains the original detector mask; refining
+                # inventory proposals must never shrink that unknown domain.
+                selected = [j for j, box in enumerate(pred.boxes)
+                            if pred.names[int(box.cls)] != "person"]
+                if selected:
+                    logits, refinement_audit = refiner.refine(
+                        small, pred.boxes.xyxy[selected].detach().float().cpu().numpy(),
+                        masks[selected].detach().float().cpu().numpy())
+                    masks = masks.clone()
+                    masks[selected] = torch.as_tensor(logits, device=masks.device, dtype=masks.dtype)
             detections = []
             arrays = {}
             overlay = rotate_image(small, -turns).copy()
@@ -488,6 +517,9 @@ def infer(
                     "detections": detections,
                     "mask_artifact": describe_file(mask_path),
                     "logit_semantics": "uncalibrated prototype logits; foreground threshold 0; FP16 soft tiles in source orientation",
+                    **(dict(mask_refinement=refinement_audit,
+                            logit_semantics=f"uncalibrated {mask_refiner.upper()} logits with guarded YOLOE fallback; threshold 0; FP16 soft tiles in source orientation")
+                       if refinement_audit is not None else {}),
                 }
             )
             if index < 20:
@@ -554,6 +586,9 @@ def infer(
             )
         canvas.save(dest / "overview.jpg", quality=90)
         results.append({k: v for k, v in summary.items() if k != "observations"})
+    if (describe_file(Path(__file__)) != _INFERENCE_CODE
+            or describe_file(vocabulary) != vocabulary_descriptor):
+        raise ValueError("inference code or vocabulary changed during execution")
     report = {
         "schema": "farm.discovery-ablation-results.v1",
         "plan_sha256": json_digest(plan),
@@ -562,15 +597,16 @@ def infer(
         "mode": "legacy-vocabulary" if checkpoint is None else "text",
         "confidence_threshold": confidence,
         "extra_predict_options": extra_options,
-        "code": describe_file(Path(__file__)),
+        "code": _INFERENCE_CODE,
         "modern_adapter_code": (
             describe_file(Path(__file__).with_name("yoloe_modern.py"))
             if checkpoint is not None
             else None
         ),
-        "vocabulary": describe_file(vocabulary),
+        "vocabulary": vocabulary_descriptor,
         "setup_seconds": setup_seconds,
         "setup_peak_allocated_mib": setup_peak_allocated_mib,
+        **(dict(mask_refiner_load_seconds=refiner_load_seconds) if refiner else {}),
         "native_predictor_parity": parity,
         "variants": results,
         "peak_process_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
@@ -600,6 +636,14 @@ def primary_profile(args):
     if len(names) != len(set(names)):
         raise ValueError("unique source views required")
     camera_policy = getattr(args, "camera_policy", "legacy")
+    resolution = getattr(args, "detector_resolution", 640)
+    if type(resolution) is not int or not 32 <= resolution <= 2048 or resolution % 32:
+        raise ValueError("detector resolution must be a multiple of 32 in 32..2048")
+    mask_refiner = getattr(args, "mask_refiner", "none")
+    sam2_checkpoint = getattr(args, "sam2_checkpoint", None)
+    sam3_checkpoint = getattr(args, "sam3_checkpoint", None)
+    from farm_runtime.quality.sam2_mask_decoder import refiner_checkpoint
+    local_refiner = refiner_checkpoint(mask_refiner, sam2_checkpoint, sam3_checkpoint)
     retained_path = getattr(args, "retained_plan", None)
     if camera_policy not in {"legacy", "progressive"}:
         raise ValueError("unknown primary camera policy")
@@ -652,7 +696,7 @@ def primary_profile(args):
                 name="balanced_upright",
                 views=selected,
                 upright=True,
-                resolution=640,
+                resolution=resolution,
                 allow_upscale=True,
             )
         ],
@@ -670,12 +714,14 @@ def primary_profile(args):
         vocabulary=describe_file(args.vocabulary),
         confidence=args.confidence,
         mode="modern-text" if args.checkpoint else "legacy-vocabulary",
-        resolution=640,
+        resolution=resolution,
         allow_upscale=True,
         world_up=args.world_up,
         iou=0.5,
         agnostic_nms=True,
         max_det=200,
+        **(dict(mask_refiner=mask_refiner, **{f"{mask_refiner}_checkpoint": describe_file(local_refiner / "model.safetensors" if mask_refiner == "sam3" else local_refiner)})
+           if mask_refiner != "none" else {}),
     )
     if args.checkpoint is None:
         config["vocabulary_head"] = describe_file(
@@ -709,6 +755,9 @@ def primary_profile(args):
             world_up=args.world_up,
             checkpoint=args.checkpoint,
             confidence=args.confidence,
+            **(dict(mask_refiner=mask_refiner, **{f"{mask_refiner}_checkpoint": local_refiner})
+               if mask_refiner != "none" else {}),
+            verify_parity=getattr(args, "verify_parity", False),
         )
         result = json.loads((args.output / "results.json").read_text())
         prediction = json.loads(
@@ -806,6 +855,12 @@ def main(argv=None):
         help="Opt-in modern text checkpoint; separate Ultralytics runtime required",
     )
     p.add_argument("--confidence", type=float, default=0.4)
+    p.add_argument("--detector-resolution", type=int, default=640)
+    p.add_argument("--mask-refiner", choices=("none", "sam2", "sam3"), default="none")
+    p.add_argument("--sam2-checkpoint", type=Path)
+    p.add_argument("--sam3-checkpoint", type=Path)
+    p.add_argument("--verify-parity", action="store_true",
+                   help="Run the native/custom predictor comparison before production inference")
     p.add_argument("--sampling", choices=("pilot", "scene"), default="scene")
     p.add_argument("--timestamps", type=int, default=48)
     p.add_argument("--world-up", nargs=3, type=float, required=True)

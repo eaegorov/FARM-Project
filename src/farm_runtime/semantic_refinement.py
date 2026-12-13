@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import time
 
@@ -39,6 +40,14 @@ APPEARANCE_PROMPT = "Name the target candidate and describe its visible appearan
 MASKED_APPEARANCE_PROMPT = APPEARANCE_PROMPT.replace(
     "a separate binary MASK DIAGRAM whose white area is the candidate. The diagram supplies location and extent, never appearance or material.",
     "a MASKED PHOTO preserving only the candidate's actual RGB pixels on a neutral gray background. Gray outside the mask hides irrelevant pixels; it is not a material, surface or object part.",
+)
+
+COMPACT_MASKED_APPEARANCE_PROMPT = (
+    'Name the target candidate and describe its visible appearance. Each sheet has two panels: '
+    'PHOTO CONTEXT is original RGB with a yellow rectangle locating the target crop; '
+    'MASKED PHOTO preserves the target crop\'s actual RGB on neutral gray. Gray hides irrelevant '
+    'pixels and never establishes material, a surface or an object part. '
+    + APPEARANCE_PROMPT[APPEARANCE_PROMPT.index('Describe the candidate'):]
 )
 
 
@@ -230,23 +239,101 @@ def validate_review(text, image_ids):
     return result
 
 
+def retry_invalid_answer(reviewer, request, response, validator, *, max_new_tokens):
+    """One schema-only retry on the same RGB/IDs; retain the rejected answer.
+
+    Never truncate lists, invent fields, relax the validator or retry a valid
+    semantic judgement. The original response and added cost stay auditable.
+    """
+    if response['parsed'] is not None:
+        return response
+    suffix = ('\nThe previous response was rejected by the schema validator. '
+              'Inspect the same images again. Return only the requested JSON, '
+              'obey every list-length limit, and use all and only the supplied image IDs.')
+    retry = reviewer.ask(request['prompt'] + suffix, request['images'],
+        request['image_ids'], validator, max_new_tokens=max_new_tokens)
+    return dict(retry,
+        seconds=float(response['seconds']) + float(retry['seconds']),
+        total_input_tokens=response.get('input_tokens', 0) + retry.get('input_tokens', 0),
+        total_output_tokens=response.get('output_tokens', 0) + retry.get('output_tokens', 0),
+        timing_scope='initial_amortized_cost_plus_single_retry',
+        schema_retry=dict(maximum_attempts=2, original_response=response,
+                          prompt_suffix=suffix, recovered=retry['parsed'] is not None))
+
+
+_PROCESS_REVIEWER = None
+_PROCESS_VLM_BACKEND = None
+
+
+def _reviewer_identity(model_path):
+    """Detect changes to local assets before reusing an already loaded model.
+
+    These process-local stamps are not model-provenance content hashes. Source
+    verification/fingerprints remain independent of this in-memory cache.
+    """
+    from farm_runtime.file_fingerprints import local_model_state
+    from farm_runtime.quality_baseline import json_digest
+    return json_digest(local_model_state(model_path))
+
+
+def _load_reviewer_components(model_path, torch):
+    from transformers import AutoProcessor, AutoModelForImageTextToText
+    processor = AutoProcessor.from_pretrained(str(model_path), local_files_only=True)
+    model = AutoModelForImageTextToText.from_pretrained(
+        str(model_path), local_files_only=True, dtype=torch.bfloat16,
+        device_map='cuda', attn_implementation='sdpa').eval()
+    return processor, model
+
+
 class LocalObjectReviewer:
     def __init__(self, model_path):
+        global _PROCESS_REVIEWER, _PROCESS_VLM_BACKEND
+        self.backend = os.environ.get('FARM_VLM_BACKEND', 'hf')
+        if self.backend not in ('hf', 'vllm'):
+            raise ValueError('FARM_VLM_BACKEND must be hf or vllm')
+        grouped = os.environ.get('FARM_HF_GROUPED_QUERY_DECODE', '0')
+        if grouped not in ('0', '1') or (grouped == '1' and self.backend != 'hf'):
+            raise ValueError('FARM_HF_GROUPED_QUERY_DECODE must be 0/1 and requires HF')
+        self.hf_grouped_query = grouped == '1'
+        if _PROCESS_VLM_BACKEND not in (None, self.backend):
+            raise ValueError('changing VLM backend requires a fresh process')
         self.model_path = Path(model_path).resolve()
+        if self.backend == 'vllm':
+            from farm_runtime.vllm_reviewer import VllmObjectReviewer
+            self._delegate = VllmObjectReviewer(self.model_path)
+            self.processor, self.model = self._delegate.processor, self._delegate.model
+            self.torch, self.cache_hit = self._delegate.torch, self._delegate.cache_hit
+            self.runtime_options = self._delegate.runtime_options
+            _PROCESS_VLM_BACKEND = self.backend
+            return
         import torch
-        from transformers import AutoProcessor, AutoModelForImageTextToText
-
         self.torch = torch
-        self.processor = AutoProcessor.from_pretrained(
-            str(model_path), local_files_only=True
-        )
-        self.model = AutoModelForImageTextToText.from_pretrained(
-            str(model_path),
-            local_files_only=True,
-            dtype=torch.bfloat16,
-            device_map="cuda",
-            attn_implementation="sdpa",
-        ).eval()
+        reuse = os.environ.get('FARM_PROCESS_MODEL_CACHE') == '1'
+        key = _reviewer_identity(self.model_path) if reuse else None
+        self.cache_hit = bool(reuse and _PROCESS_REVIEWER is not None
+                              and _PROCESS_REVIEWER[0] == key)
+        if self.cache_hit:
+            self.processor, self.model = _PROCESS_REVIEWER[1:]
+        else:
+            # At most one model is retained, and only in an explicitly opted-in
+            # run-local worker. No weights or derived disk caches are copied.
+            _PROCESS_REVIEWER = None
+            self.processor, self.model = _load_reviewer_components(self.model_path, torch)
+            if reuse:
+                if key != _reviewer_identity(self.model_path):
+                    raise ValueError('reviewer assets changed while loading')
+                _PROCESS_REVIEWER = key, self.processor, self.model
+        _PROCESS_VLM_BACKEND = self.backend
+        self.runtime_options = dict(grouped_query_decode=self.hf_grouped_query)
+
+    def _generate(self, batch, max_new_tokens):
+        if not getattr(self, 'hf_grouped_query', False):
+            return self.model.generate(**batch, max_new_tokens=max_new_tokens, do_sample=False)
+        from farm_runtime.grouped_query_attention import grouped_query_decode
+        with grouped_query_decode(self.model) as audit:
+            output = self.model.generate(**batch, max_new_tokens=max_new_tokens, do_sample=False)
+        self.last_attention_audit = audit
+        return output
 
     def review(self, images, image_ids, *, semantic_only=False):
         return self.ask(
@@ -257,6 +344,9 @@ class LocalObjectReviewer:
         )
 
     def ask(self, prompt, images, image_ids, validator, *, max_new_tokens=500):
+        if getattr(self, '_delegate', None) is not None:
+            return self._delegate.ask(prompt, images, image_ids, validator,
+                                      max_new_tokens=max_new_tokens)
         if not 1 <= len(images) <= 3 or len(images) != len(image_ids):
             raise ValueError("one to three aligned image/ID pairs required")
         torch = self.torch
@@ -283,9 +373,7 @@ class LocalObjectReviewer:
         torch.cuda.synchronize()
         started = time.monotonic()
         with torch.inference_mode():
-            output = self.model.generate(
-                **batch, max_new_tokens=max_new_tokens, do_sample=False
-            )
+            output = self._generate(batch, max_new_tokens)
         torch.cuda.synchronize()
         raw = self.processor.decode(
             output[0, batch.input_ids.shape[1] :], skip_special_tokens=True
@@ -301,4 +389,73 @@ class LocalObjectReviewer:
             seconds=time.monotonic() - started,
             input_tokens=batch.input_ids.shape[1],
             output_tokens=output.shape[1] - batch.input_ids.shape[1],
+            **(dict(attention=dict(self.last_attention_audit))
+               if getattr(self, 'hf_grouped_query', False) else {}),
         )
+
+    def ask_many(self, requests, validator, *, max_new_tokens=500):
+        """Generate independent answers in one padded batch, preserving order.
+
+        Each request owns its prompt, images and IDs. Validation is per answer;
+        an invalid response never shifts another request's identity. `seconds`
+        is an amortized batch cost, while `batch_seconds` is the actual latency.
+        A singleton uses the original path, including its generation settings.
+        """
+        if getattr(self, '_delegate', None) is not None:
+            return self._delegate.ask_many(requests, validator, max_new_tokens=max_new_tokens)
+        if not requests:
+            return []
+        if len(requests) == 1:
+            row = requests[0]
+            return [self.ask(row['prompt'], row['images'], row['image_ids'], validator,
+                             max_new_tokens=max_new_tokens)]
+        conversations = []
+        for row in requests:
+            images, ids = row['images'], row['image_ids']
+            if not 1 <= len(images) <= 3 or len(images) != len(ids):
+                raise ValueError('one to three aligned image/ID pairs required')
+            content = [dict(type='text', text=row['prompt'])]
+            for image, image_id in zip(images, ids):
+                content.extend([dict(type='text', text=f'Sheet image_id={image_id}'),
+                                dict(type='image', image=image)])
+            conversations.append([dict(role='user', content=content)])
+        tokenizer = self.processor.tokenizer
+        padding_side = tokenizer.padding_side
+        try:
+            # Decoder-only generation must pad on the left. Restore the shared
+            # tokenizer afterwards so singleton/review behaviour stays intact.
+            tokenizer.padding_side = 'left'
+            batch = self.processor.apply_chat_template(
+                conversations, tokenize=True, padding=True, add_generation_prompt=True,
+                return_dict=True, return_tensors='pt', enable_thinking=False).to('cuda')
+        finally:
+            tokenizer.padding_side = padding_side
+        torch = self.torch
+        torch.cuda.synchronize()
+        started = time.monotonic()
+        with torch.inference_mode():
+            output = self._generate(batch, max_new_tokens)
+        torch.cuda.synchronize()
+        width = batch.input_ids.shape[1]
+        generated = output[:, width:].cpu().tolist()
+        actual_input = batch.attention_mask.sum(dim=1).cpu().tolist()
+        eos = self.model.generation_config.eos_token_id
+        eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
+        results = []
+        for index, (tokens, request) in enumerate(zip(generated, requests, strict=True)):
+            length = next((i + 1 for i, t in enumerate(tokens) if t in eos), len(tokens))
+            raw = self.processor.decode(tokens[:length], skip_special_tokens=True)
+            try:
+                parsed, error = validator(raw, request['image_ids']), None
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                parsed, error = None, str(exc)
+            results.append(dict(raw=raw, parsed=parsed, validation_error=error,
+                input_tokens=int(actual_input[index]), output_tokens=length,
+                padded_input_tokens=width, batch_size=len(requests), batch_index=index,
+                timing_scope='amortized_batch'))
+        seconds = time.monotonic() - started
+        for result in results:
+            result.update(seconds=seconds / len(results), batch_seconds=seconds)
+            if getattr(self, 'hf_grouped_query', False):
+                result['attention'] = dict(self.last_attention_audit)
+        return results

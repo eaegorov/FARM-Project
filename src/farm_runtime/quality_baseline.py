@@ -9,12 +9,10 @@ from pathlib import Path
 from typing import Any
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def sha256_file(path: Path, *, force_full=False) -> str:
+    from farm_runtime.file_fingerprints import file_sha256
+    return file_sha256(path, cache_dir=os.environ.get('FARM_RUN_FINGERPRINT_CACHE') or None,
+                       force_full=force_full)
 
 
 def json_digest(value: Any) -> str:
@@ -39,9 +37,10 @@ def write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
 
 
-def describe_file(path: Path) -> dict[str, Any]:
+def describe_file(path: Path, *, force_full=False) -> dict[str, Any]:
     stat = path.stat()
-    result = {"path": str(path.absolute()), "bytes": stat.st_size, "sha256": sha256_file(path)}
+    result = {"path": str(path.absolute()), "bytes": stat.st_size,
+              "sha256": sha256_file(path, **(dict(force_full=True) if force_full else {}))}
     if path.is_symlink():
         result["symlink"] = os.readlink(path)
     # A concurrently replaced input must never silently become a frozen input.

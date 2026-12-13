@@ -31,6 +31,62 @@ CONNECTION = dict(connection_radius_multiplier=2.0,
 POLICY = dict(neighbors=16, minimum_dominant_fraction=0.6,
               maximum_component_fraction=0.05, maximum_removed_fraction=0.15,
               minimum_relative_separation=0.25)
+EVIDENCE_POLICY = dict(minimum_positive_timestamps=2, minimum_purity=0.85,
+                       maximum_negative_timestamps=0, all_component_rows_required=True)
+
+
+def load_cleanup_evidence(catalog, catalog_path):
+    from farm_runtime.quality.native_observations import load_evidence
+    from farm_runtime.quality.surface_confirmation import _native
+    from tools.farm_shaper_bridge.gaussian_lift import load_config
+
+    ref = (catalog.get('confirmed_native_output') or catalog.get('source_native_output')
+           or catalog.get('native_output'))
+    native_path = resolve_catalog_file(ref, catalog_path)
+    native, run, manifest, report, _ = _native(native_path)
+    if (manifest['source_ply']['sha256'] != catalog['source_ply']['sha256']
+            or manifest['meters_per_scene_unit'] != catalog['meters_per_scene_unit']):
+        raise ValueError('cleanup evidence differs from catalog source or scale')
+    from farm_runtime.quality.mask_refinement import checked_file
+    config, _ = load_config(checked_file(native['config']))
+    evidence, _, _ = load_evidence(report.get('evidence'), run, manifest, config,
+                                   source_input=native['input'])
+    refs = dict(source_render=report['evidence'])
+    if report.get('peeling_evidence'):
+        extra, _, _ = load_evidence(report['peeling_evidence'], run, manifest, config,
+            source_input=native['input'], expected_origin='bounded_virtual_peeling')
+        evidence = {oid: (evidence[oid], extra[oid]) for oid in evidence}
+        refs['bounded_virtual_peeling'] = report['peeling_evidence']
+    return evidence, refs
+
+
+def protected_evidence_rows(indices, members, evidence):
+    """Use one raw member's actual multiview support, never sums across aliases."""
+    protected = np.zeros(len(indices), bool)
+    for member in members:
+        if member not in evidence:
+            raise ValueError('cleanup family is outside the saved evidence namespace')
+        records = evidence[member]
+        qualified, vetoed = np.zeros(len(indices), bool), np.zeros(len(indices), bool)
+        for item in (records if isinstance(records, tuple) else (records,)):
+            if not len(item.indices):
+                continue
+            positions = np.searchsorted(item.indices, indices)
+            found = positions < len(item.indices)
+            found[found] &= item.indices[positions[found]] == indices[found]
+            source = positions[found]
+            purity = item.positive_weight[source] / np.maximum(
+                item.positive_weight[source] + item.negative_weight[source], 1e-8)
+            # Each physical measurement must qualify on its own. Summing
+            # source and virtual passes would count the same cameras twice.
+            vetoed[found] |= item.negative_timestamps[source] > EVIDENCE_POLICY['maximum_negative_timestamps']
+            qualified[found] |= (
+                (item.positive_timestamps[source] >= EVIDENCE_POLICY['minimum_positive_timestamps'])
+                & (item.negative_timestamps[source] <= EVIDENCE_POLICY['maximum_negative_timestamps'])
+                & (purity >= EVIDENCE_POLICY['minimum_purity'])
+            )
+        protected |= qualified & ~vetoed
+    return protected
 
 
 def subset_bank(bank, keep):
@@ -45,7 +101,7 @@ def subset_bank(bank, keep):
     return result
 
 
-def export(catalog_path, output):
+def export(catalog_path, output, *, protect_evidence=False):
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
     started = time.monotonic()
     catalog_path, output = Path(catalog_path).resolve(), Path(output).resolve()
@@ -68,6 +124,7 @@ def export(catalog_path, output):
     validate_instance_bank(bank, source_count=ply.count)
     if set(bank) != {'object_ids', 'indptr', 'indices', 'confidence', 'timestamp_support'}:
         raise ValueError('unrecognized native bank attributes; cannot drop or misalign them')
+    evidence, evidence_ref = load_cleanup_evidence(catalog, catalog_path) if protect_evidence else (None, None)
     result = deepcopy(catalog)
     objects = {o['object_id']: o for o in result['objects']}
     if len(objects) != len(result['objects']):
@@ -104,7 +161,13 @@ def export(catalog_path, output):
                                                  for k in ('center_m','dimensions_m')):
             raise ValueError('stored OBB does not match exact native support')
         radii = np.exp(np.column_stack([ply.data[k][ids] for k in ('scale_0','scale_1','scale_2')]).astype(np.float64)).max(axis=1) * scale
-        removed, decision = remote_component_mask(xyz, radii, CONNECTION, POLICY)
+        protected = None
+        if evidence is not None:
+            members = row.get('object_family', {}).get('member_ids',
+                [row.get('source_group', {}).get('id', gid)])
+            protected = protected_evidence_rows(ids, members, evidence)
+        removed, decision = remote_component_mask(xyz, radii, CONNECTION, POLICY,
+                                                  protected_rows=protected)
         keep[sl] = ~removed
         record = dict(object_id=gid, label=row.get('label'), before=len(ids), **decision,
                       before_dimensions=box['dimensions_m'], after_dimensions=box['dimensions_m'])
@@ -137,6 +200,8 @@ def export(catalog_path, output):
                    changed_objects=sum(r['removed'] > 0 for r in audit), removed_gaussians=int((~keep).sum()),
                    retained_gaussians=int(keep.sum()), decisions=dict(Counter(r['reason'] for r in audit)),
                    geometric_prior_not_identity_proof=True, labels_and_identities_preserved=True,
+                   **(dict(source_evidence=evidence_ref, evidence_policy=EVIDENCE_POLICY)
+                      if evidence is not None else {}),
                    physical_size_validated=False, closed_test_opened=False,
                    seconds=time.monotonic()-started)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -163,8 +228,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--catalog', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--protect-evidence', action='store_true',
+                   help='Veto removal of complete components supported by SHA-bound multiview ObjectEvidence')
     args = p.parse_args(argv)
-    result = export(args.catalog, args.output)
+    result = export(args.catalog, args.output, protect_evidence=args.protect_evidence)
     print(json.dumps({k:result[k] for k in ('records','changed_objects','removed_gaussians','seconds')}), flush=True)
     return 0
 

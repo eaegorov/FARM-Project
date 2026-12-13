@@ -24,7 +24,7 @@ def depth_spread_gate(gaussians, item, frame, depth, sigma, config):
     u, v, z = project_metric(
         gaussians.means_m[item.indices], frame.T_world_cam, frame.K
     )
-    ui, vi = np.rint(u).astype(np.int64), np.rint(v).astype(np.int64)
+    ui, vi = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
     h, w = frame.depth_size
     policy = config["candidate"]
     inside = (
@@ -80,9 +80,13 @@ def _measure_view(gaussians, run, frame, object_id, config):
     weights = np.stack(
         [target["positive_weight"], target["negative_weight"], surface], axis=-1
     )
+    extra = {}
+    if config['render'].get('contributor_backend', 'autograd') != 'autograd':
+        extra['backend'] = config['render']['contributor_backend']
+    if config['mask'].get('contributor_depth_policy') == 'pixel':
+        extra['depth_policy'] = config['candidate']
     gradient, alpha, invariant = lift.contributor_vjp(
-        gaussians, run, frame, weights, float(config["render"]["invariant_tolerance"])
-    )
+        gaussians, run, frame, weights, float(config["render"]["invariant_tolerance"]), **extra)
     contributions = gradient.float().cpu().numpy()
     del gradient, alpha, weights
     view, intrinsic, height, width = lift.camera_tensors(run, frame)
@@ -126,7 +130,13 @@ def _aggregate(item, measurements, gaussians, config):
     grouped = defaultdict(list)
     for frame, values, sigma, depth, audit in measurements:
         selected = values[item.indices].copy()
-        gate = depth_spread_gate(gaussians, item, frame, depth, sigma, config)
+        gate = (np.ones(len(item.indices), dtype=bool)
+                if config['mask'].get('contributor_depth_policy') == 'pixel'
+                else depth_spread_gate(gaussians, item, frame, depth, sigma, config))
+        if item.depth_gate_rejected_views is not None:
+            item.depth_gate_rejected_views += (
+                ~gate & np.any(selected > 0, axis=1)
+            ).astype(np.uint32)
         selected[~gate] = 0
         audit["depth_spread_compatible_candidates"] = int(gate.sum())
         grouped[frame.physical_timestamp].append(selected)
@@ -245,6 +255,7 @@ def recover_contributor_candidates(run, gaussians, split, evidence, config, rows
             visible_weight=np.zeros(count, np.float32),
             positive_timestamps=np.zeros(count, np.uint16),
             negative_timestamps=np.zeros(count, np.uint16),
+            depth_gate_rejected_views=np.zeros(count, np.uint32),
         )
         _aggregate(item, measurements, gaussians, config)
         local_rows = lift.make_claims({oid: item}, gaussians.count, config)[3]

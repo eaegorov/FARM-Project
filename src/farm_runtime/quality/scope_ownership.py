@@ -168,6 +168,7 @@ def preserve_scope_alternatives(
     *,
     run,
     split,
+    containment=None,
 ):
     """A bounded CPU stage; all costly rendered contributions are reused."""
     if type(budget) is not int or not 1 <= budget <= 16:
@@ -177,8 +178,9 @@ def preserve_scope_alternatives(
     geometry = json.loads(geometry_path.read_text())
     if geometry.get("test_opened") is not False:
         raise ValueError("development geometry required")
-    neighbors, relations, observation_nodes = current_scope_containment(
-        run, split, evidence.keys()
+    neighbors, relations, observation_nodes = (
+        current_scope_containment(run, split, evidence.keys())
+        if containment is None else containment
     )
     rows_by_id = {row["object_id"]: row for row in object_rows}
     lost = {

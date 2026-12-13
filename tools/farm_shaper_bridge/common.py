@@ -99,11 +99,9 @@ def atomic_npz(path: Path, **arrays: np.ndarray) -> None:
 
 
 def sha256_file(path: Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(chunk_bytes):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from farm_runtime.file_fingerprints import file_sha256
+    return file_sha256(path, chunk_bytes=chunk_bytes,
+                       cache_dir=os.environ.get('FARM_RUN_FINGERPRINT_CACHE') or None)
 
 
 def canonical_sha256(payload: Any) -> str:

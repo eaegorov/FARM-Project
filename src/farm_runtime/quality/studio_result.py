@@ -152,6 +152,8 @@ def export(catalog_path, output):
     if type(scale) not in (int, float) or not np.isfinite(scale) or scale <= 0:
         raise ValueError("positive finite recorded reconstruction scale required")
     source_path = _checked_artifact(catalog["source_ply"], catalog_path)
+    if describe_file(source_path, force_full=True)['sha256'] != catalog['source_ply']['sha256']:
+        raise ValueError('source PLY content differs from catalog at final export')
     source_stat = _stable_stat(source_path)
     ply = open_graphdeco_ply(source_path)
     if ply.count != count:

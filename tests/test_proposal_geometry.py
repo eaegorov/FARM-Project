@@ -36,7 +36,7 @@ def test_metric_backprojection_and_exclusion_are_not_background():
     mask = np.zeros((40, 40), bool)
     mask[15:26, 15:26] = True
     points, metrics = surface_points(mask, **f)
-    np.testing.assert_allclose(np.median(points, axis=0), [1.0, 2.0, 5.0])
+    np.testing.assert_allclose(np.median(points, axis=0), [1.025, 2.025, 5.0])
     f["excluded"][:] = True
     points, metrics = surface_points(mask, **f)
     assert len(points) == 0

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import shutil
 import signal
@@ -279,6 +280,8 @@ def run_monitored_process(
 ) -> ProcessResult:
     if not command:
         raise ValueError("command must not be empty")
+    if not math.isfinite(interval_seconds) or interval_seconds <= 0:
+        raise ValueError('positive finite telemetry interval required')
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
     telemetry_path.parent.mkdir(parents=True, exist_ok=True)
     started_at = utc_now()
@@ -327,7 +330,17 @@ def run_monitored_process(
                         timed_out = True
                         _terminate_group(process)
                         break
-                    time.sleep(interval_seconds)
+                    # Sampling cadence must not become a minimum stage
+                    # duration. Wake as soon as the child exits, and never
+                    # sleep beyond the remaining execution deadline.
+                    wait_seconds = interval_seconds
+                    if timeout_seconds is not None:
+                        wait_seconds = min(wait_seconds, max(
+                            0., timeout_seconds - (time.monotonic() - start_monotonic)))
+                    try:
+                        process.wait(timeout=wait_seconds)
+                    except subprocess.TimeoutExpired:
+                        pass
         except KeyboardInterrupt:
             interrupted = True
             _terminate_group(process)

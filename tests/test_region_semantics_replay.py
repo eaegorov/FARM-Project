@@ -100,6 +100,20 @@ def test_replay_routes_complete_membership_and_preserves_all_attributes(saved):
         replay.export(saved["request"], out)
 
 
+@pytest.mark.parametrize('surface', ['wall', 'ceiling'])
+def test_replay_records_the_confirmed_surface_instead_of_hardcoded_floor(saved, surface):
+    response = saved['report']['objects'][1]['response']
+    for row in response['parsed']['views']:
+        row.update(surface=surface, label='concrete ' + surface)
+    response['raw'] = json.dumps(response['parsed'])
+    saved['pin']()
+    out = saved['root'] / 'new-surface'
+    result = replay.export(saved['request'], out)
+    assert result['routed_object_ids'] == [9]
+    catalog = json.loads((out / 'catalog.json').read_text())
+    assert catalog['scene_context'][-1]['label'] == surface + ' region'
+
+
 @pytest.mark.parametrize("field", ["physical_timestamp", "mask_fraction", "image_id"])
 def test_replay_rejects_answers_paired_with_different_observations(saved, field):
     saved["report"]["objects"][1]["views"][0][field] = "changed" if field == "physical_timestamp" else 0

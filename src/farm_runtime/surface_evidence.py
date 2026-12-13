@@ -7,12 +7,12 @@ Disconnected surface components are query targets, not permission to prune.
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import distance_transform_edt
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from farm_runtime.proposal_geometry import project_evidence
+from farm_runtime.binary_morphology import outside_euclidean_guard
 
 
 def point_observation(points, mask, *, background_guard_pixels=3, **frame):
@@ -40,8 +40,8 @@ def point_observation(points, mask, *, background_guard_pixels=3, **frame):
     result["in_front_of_surface"][evidence["in_front_of_surface_indices"]] = True
     if has_mask:
         result["positive"][indices] = grid[y, x]
-        distance = distance_transform_edt(~grid)
-        result["negative"][indices] = distance[y, x] > background_guard_pixels
+        negative = outside_euclidean_guard(grid, background_guard_pixels)
+        result["negative"][indices] = negative[y, x]
     result["unknown"] = ~(result["positive"] | result["negative"])
     return result
 

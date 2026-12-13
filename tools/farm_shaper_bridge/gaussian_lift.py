@@ -82,6 +82,19 @@ class GaussianSet:
     radius_m: np.ndarray
     opacity_cpu: np.ndarray
     count: int
+    candidate_spatial_index: Any = None
+
+
+def candidate_spatial_index(gaussians, *, device='cpu'):
+    """Share one immutable original-row index across candidate and peel stages."""
+    from tools.farm_shaper_bridge.lift_candidates import CandidateSpatialIndex
+    index = getattr(gaussians, 'candidate_spatial_index', None)
+    if index is None or index.device != device:
+        index = CandidateSpatialIndex(gaussians.means_m, device=device)
+        gaussians.candidate_spatial_index = index
+    if index.source is not gaussians.means_m:
+        raise ValueError('Gaussian spatial index source changed')
+    return index
 
 
 @dataclass
@@ -95,6 +108,9 @@ class ObjectEvidence:
     visible_weight: np.ndarray
     positive_timestamps: np.ndarray
     negative_timestamps: np.ndarray
+    # Counts source views with nonzero contribution rejected by the depth gate;
+    # this diagnostic must not be interpreted as independent capture support.
+    depth_gate_rejected_views: np.ndarray | None = None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -215,6 +231,12 @@ def _require_sections(config: Mapping[str, Any]) -> None:
     finite("render", "invariant_tolerance", minimum=0)
     integer("render", "alignment_guard_views", minimum=1)
     finite("render", "alignment_guard_max_absolute_depth_error_m", minimum=0)
+    if config['render'].get('depth_gate_device', 'cpu') not in ('cpu', 'cuda'):
+        raise ValueError('render.depth_gate_device must be cpu or cuda')
+    if config['render'].get('candidate_device', 'cpu') not in ('cpu', 'cuda'):
+        raise ValueError('render.candidate_device must be cpu or cuda')
+    if type(config['render'].get('retain_allocator', False)) is not bool:
+        raise ValueError('render.retain_allocator must be boolean')
 
     for key in ("obb_padding_m", "obb_padding_fraction", "depth_absolute_tolerance_m",
                 "depth_relative_tolerance", "radius_tolerance_multiplier"):
@@ -226,16 +248,47 @@ def _require_sections(config: Mapping[str, Any]) -> None:
         finite("candidate", "surface_voxel_m", minimum=0, minimum_open=True)
     if config["candidate"].get("depth_gate_policy", "surface") not in ("surface", "not_behind"):
         raise ValueError("candidate.depth_gate_policy must be surface or not_behind")
+    if config["candidate"].get("surface_depth_policy", "stable") not in ("stable", "valid"):
+        raise ValueError("candidate.surface_depth_policy must be stable or valid")
+    depth_policy = config["mask"].get("contributor_depth_policy", "legacy")
+    backend = config["render"].get("contributor_backend", "autograd")
+    if depth_policy not in ("legacy", "footprint_bounds", "pixel"):
+        raise ValueError("unknown mask.contributor_depth_policy")
+    if backend not in ("autograd", "direct"):
+        raise ValueError("unknown render.contributor_backend")
+    if depth_policy == "pixel" and (backend != "direct" or config["candidate"].get("depth_gate_policy") != "not_behind"):
+        raise ValueError("pixel depth evidence requires direct backend and not_behind policy")
+    depth_radius = config['candidate'].get('depth_radius_policy', 'max_axis')
+    if depth_radius not in ('max_axis', 'view_covariance'):
+        raise ValueError('known candidate.depth_radius_policy required')
+    if depth_radius == 'view_covariance' and depth_policy != 'pixel':
+        raise ValueError('view covariance depth radius requires pixel contributor evidence')
     if "rendered_recovery_budget" in config["candidate"]:
         if integer("candidate", "rendered_recovery_budget", minimum=0) > 8:
             raise ValueError("candidate.rendered_recovery_budget must be at most 8")
     finite("candidate", "minimum_opacity", minimum=0, maximum=1)
     finite("candidate", "maximum_radius_m", minimum=0, minimum_open=True)
+    peeling = config.get('peeling')
+    if peeling is not None:
+        if not isinstance(peeling, dict) or type(peeling.get('enabled')) is not bool:
+            raise ValueError('peeling.enabled must be boolean')
+        if (type(peeling.get('passes')) is not int or peeling['passes'] not in (1, 2)
+                or peeling.get('envelope_policy') not in ('strong_core', 'observed_surface')):
+            raise ValueError('peeling requires one or two passes and a known envelope policy')
+        if peeling.get('view_policy', 'chronological') not in ('chronological', 'angular_coverage'):
+            raise ValueError('peeling requires a known build capture selection policy')
+        if type(peeling.get('background_plane_guard', False)) is not bool:
+            raise ValueError('peeling.background_plane_guard must be boolean')
+    scope = config.get('scope', {})
+    if not isinstance(scope, dict) or type(scope.get('defer_conflict_residuals', False)) is not bool:
+        raise ValueError('scope.defer_conflict_residuals must be boolean')
 
     if config["mask"].get("negative_domain", "ring") not in ("ring", "visible_background"):
         raise ValueError("mask.negative_domain must be ring or visible_background")
     if config["mask"].get("other_mask_negative_policy", "exclude") not in ("exclude", "background"):
         raise ValueError("mask.other_mask_negative_policy must be exclude or background")
+    if config["mask"].get("positive_weight_policy", "eroded_inlier") not in ("eroded_inlier", "distance_transform"):
+        raise ValueError("mask.positive_weight_policy must be eroded_inlier or distance_transform")
     for key in ("positive_depth_policy", "negative_depth_policy"):
         if config["mask"].get(key, "stable") not in ("stable", "valid"):
             raise ValueError(f"mask.{key} must be stable or valid")
@@ -372,7 +425,43 @@ def runtime_inventory() -> dict[str, Any]:
     }
 
 
+_PROCESS_GAUSSIANS = None
+
+
+def _gaussian_tensor_versions(gs):
+    return tuple((tensor.data_ptr(), tensor._version) for tensor in
+                 (gs.means, gs.scales, gs.quats, gs.opacities))
+
+
 def load_gaussians(table, meters_per_scene_unit: float) -> GaussianSet:
+    """Optionally retain one immutable source in an explicit run-local worker."""
+    global _PROCESS_GAUSSIANS
+    import torch
+    if os.environ.get('FARM_PROCESS_GAUSSIAN_CACHE') != '1':
+        _PROCESS_GAUSSIANS = None
+        return _load_gaussians_uncached(table, meters_per_scene_unit)
+    if not torch.cuda.is_available():
+        raise RuntimeError('CUDA is required for exact contributor rendering')
+    key = (str(table.path), sha256_file(table.path), table.count,
+           float(meters_per_scene_unit), torch.cuda.current_device())
+    if _PROCESS_GAUSSIANS is not None and _PROCESS_GAUSSIANS[0] == key:
+        _, gs, versions = _PROCESS_GAUSSIANS
+        if (_gaussian_tensor_versions(gs) != versions or any(a.flags.writeable for a in
+                (gs.means_scene, gs.means_m, gs.radius_m, gs.opacity_cpu))):
+            raise RuntimeError('cached source Gaussians were mutated')
+        return gs
+    _PROCESS_GAUSSIANS = None
+    # Versioned tensors let us detect accidental in-place changes by a caller,
+    # even if that caller invoked the loader from an inference-mode context.
+    with torch.inference_mode(False):
+        gs = _load_gaussians_uncached(table, meters_per_scene_unit)
+    for array in (gs.means_scene, gs.means_m, gs.radius_m, gs.opacity_cpu):
+        array.setflags(write=False)
+    _PROCESS_GAUSSIANS = key, gs, _gaussian_tensor_versions(gs)
+    return gs
+
+
+def _load_gaussians_uncached(table, meters_per_scene_unit: float) -> GaussianSet:
     import torch
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for exact contributor rendering")
@@ -509,7 +598,17 @@ def contributor_vjp(
     frame: Frame,
     pixel_weights: np.ndarray,
     invariant_tolerance: float,
+    *,
+    return_projection=False,
+    backend="autograd",
+    depth_policy=None,
 ):
+    if backend == "direct":
+        from tools.farm_shaper_bridge.contributor_raster import contributor_sums
+        return contributor_sums(gaussians, run, frame, pixel_weights, invariant_tolerance,
+            return_projection=return_projection, depth_policy=depth_policy)
+    if backend != "autograd" or depth_policy is not None:
+        raise ValueError("known contributor backend and compatible depth policy required")
     import torch
     from gsplat import rasterization
 
@@ -523,7 +622,7 @@ def contributor_vjp(
         device="cuda",
         requires_grad=True,
     )
-    rendered, alpha, _ = rasterization(
+    rendered, alpha, meta = rasterization(
         **raster_kwargs(gaussians, run, view, intrinsic, height, width),
         colors=query,
         sh_degree=None,
@@ -548,6 +647,9 @@ def contributor_vjp(
     result = gradient.detach()
     alpha_out = alpha.detach()
     del rendered, query, weights_gpu, alpha, gradient, view, intrinsic
+    if return_projection:
+        projection = {key: meta[key].detach() for key in ('gaussian_ids', 'means2d', 'radii', 'depths')}
+        return result, alpha_out, error, projection
     return result, alpha_out, error
 
 
@@ -1209,12 +1311,7 @@ def build_candidates(
     config: Mapping[str, Any],
 ) -> tuple[dict[int, ObjectEvidence], list[dict[str, Any]]]:
     policy = config["candidate"]
-    tree = cKDTree(
-        gaussians.means_m,
-        compact_nodes=False,
-        balanced_tree=False,
-        copy_data=False,
-    )
+    spatial_index = candidate_spatial_index(gaussians, device=config['render'].get('candidate_device', 'cpu'))
     split_rows = {int(row["object_id"]): row for row in split["objects"]}
     evidence: dict[int, ObjectEvidence] = {}
     rows: list[dict[str, Any]] = []
@@ -1225,10 +1322,7 @@ def build_candidates(
         )
         half = 0.5 * obj.dimensions_m + padding
         radius = float(np.linalg.norm(half))
-        approximate = np.asarray(
-            tree.query_ball_point(obj.center_m, radius, workers=-1),
-            dtype=np.int64,
-        )
+        approximate = spatial_index.radius(obj.center_m, radius)
         if approximate.size:
             local = (gaussians.means_m[approximate] - obj.center_m) @ obj.rotation
             inside = np.all(np.abs(local) <= half, axis=1)
@@ -1239,7 +1333,8 @@ def build_candidates(
         obb_count = len(indices)
         expansion = {"domain": policy.get("domain", "obb"), "obb_candidates": obb_count}
         if policy.get("domain", "obb") == "obb_mask_surface":
-            surface_ids, surface_audit = mask_surface_candidates(run, obj, gaussians, split, config)
+            surface_ids, surface_audit = mask_surface_candidates(
+                run, obj, gaussians, split, config, spatial_index=spatial_index)
             indices = np.union1d(indices, surface_ids)
             expansion.update(surface_audit)
             expansion["added_outside_obb"] = len(indices) - obb_count
@@ -1257,6 +1352,7 @@ def build_candidates(
             visible_weight=np.zeros(count, dtype=np.float32),
             positive_timestamps=np.zeros(count, dtype=np.uint16),
             negative_timestamps=np.zeros(count, dtype=np.uint16),
+            depth_gate_rejected_views=np.zeros(count, dtype=np.uint32),
         )
         rows.append({
             "object_id": obj.object_id,
@@ -1265,11 +1361,10 @@ def build_candidates(
             "search": expansion,
             "obb_padding_m": padding.astype(float).tolist(),
         })
-    del tree
     return evidence, rows
 
 
-def mask_surface_candidates(run, obj, gaussians, split, config):
+def mask_surface_candidates(run, obj, gaussians, split, config, *, spatial_index=None):
     from tools.farm_shaper_bridge.lift_candidates import backproject_mask_surface, surface_candidate_indices
     policy = config["candidate"]
     # The same global physical-timestamp split owns both candidate construction
@@ -1286,9 +1381,11 @@ def mask_surface_candidates(run, obj, gaussians, split, config):
         frame = run.frame(image_id)
         decoded, surface_weight, audit, depth_audit = _load_view_masks(run, frame, {obj.object_id: observations}, config)
         depth = np.load(frame.depth_path, mmap_mode="r")
-        # Candidate backprojection retains stable depth even when foreground
-        # contribution evidence permits thin depth-discontinuous structures.
-        mask = decoded[obj.object_id]["raw"] & _surface_interior(depth, run, config)
+        surface = (_valid_surface(depth, run) if policy.get("surface_depth_policy", "stable") == "valid"
+                   else _surface_interior(depth, run, config))
+        # The broader v2 search is not ownership: VJP and multiview gates still
+        # decide whether a candidate belongs to the object.
+        mask = decoded[obj.object_id]["raw"] & surface
         excluded, _ = load_observation_exclusion(run, frame)
         if excluded is not None:
             mask &= ~excluded
@@ -1304,18 +1401,23 @@ def mask_surface_candidates(run, obj, gaussians, split, config):
     indices, audit = surface_candidate_indices(gaussians.means_m, gaussians.radius_m, gaussians.opacity_cpu,
         seeds_array, minimum_opacity=float(policy["minimum_opacity"]), maximum_radius=float(policy["maximum_radius_m"]),
         radius_multiplier=float(policy["radius_tolerance_multiplier"]), surface_tolerance=tolerance,
-        voxel_size=float(policy["surface_voxel_m"]))
+        voxel_size=float(policy["surface_voxel_m"]), spatial_index=spatial_index)
     return indices, {**audit, "surface_candidates": len(indices), "source_views": sources,
                      "heldout_consumed": False, "ownership": "requires unchanged exact VJP and multiview gates"}
 
 
-def _surface_interior(depth: np.ndarray, run: RunData, config: Mapping[str, Any]) -> np.ndarray:
+def _valid_surface(depth, run):
     values = np.asarray(depth, dtype=np.float32)
-    valid = (
+    return (
         np.isfinite(values)
         & (values >= float(run.rgbd_config["depth_min_m"]))
         & (values <= float(run.rgbd_config["depth_max_m"]))
     )
+
+
+def _surface_interior(depth: np.ndarray, run: RunData, config: Mapping[str, Any]) -> np.ndarray:
+    values = np.asarray(depth, dtype=np.float32)
+    valid = _valid_surface(depth, run)
     kernel = np.ones((3, 3), dtype=np.uint8)
     valid_interior = cv2.erode(valid.astype(np.uint8), kernel, iterations=1).astype(bool)
     maximum = cv2.dilate(np.where(valid, values, 0).astype(np.float32), kernel)
@@ -1346,6 +1448,23 @@ def negative_mask_ring(raw, other, surface, ring_kernel, guard_pixels=0, *, doma
     return dilated & ~protected & ~other & surface
 
 
+def positive_mask_weights(raw, inlier, policy):
+    """Keep every observed thin pixel weighted in the opt-in v2 policy."""
+    if policy.get("positive_weight_policy", "eroded_inlier") == "distance_transform":
+        # Explicit outside zeros also handle masks touching the image boundary.
+        distance = cv2.distanceTransform(
+            np.pad(raw.astype(np.uint8), 1), cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+        )[1:-1, 1:-1]
+        return np.where(raw, np.where(distance >= 2.0,
+                        float(policy["inlier_weight"]), float(policy["raw_interior_weight"])),
+                        0.0).astype(np.float32)
+    eroded = cv2.erode(raw.astype(np.uint8), np.ones((3, 3), np.uint8),
+                       iterations=int(policy["erosion_pixels"])).astype(bool)
+    positive = eroded.astype(np.float32) * float(policy["raw_interior_weight"])
+    positive[inlier & raw] = float(policy["inlier_weight"])
+    return positive
+
+
 def _load_view_masks(
     run: RunData,
     frame: Frame,
@@ -1359,9 +1478,7 @@ def _load_view_masks(
     excluded, exclusion_audit = load_observation_exclusion(run, frame)
     if excluded is not None:
         surface &= ~excluded
-    valid_surface = (np.isfinite(depth) &
-        (depth >= float(run.rgbd_config["depth_min_m"])) &
-        (depth <= float(run.rgbd_config["depth_max_m"])))
+    valid_surface = _valid_surface(depth, run)
     if excluded is not None:
         valid_surface &= ~excluded
     # Rendered contribution remains defined at mixed-depth boundaries; source
@@ -1399,7 +1516,6 @@ def _load_view_masks(
         all_raw |= item["raw"]
     reference = float(config["render"]["evidence_reference_long_side"])
     normalizer = (reference / max(frame.depth_size)) ** 2
-    kernel_erode = np.ones((3, 3), dtype=np.uint8)
     ring_pixels = int(config["mask"]["negative_ring_pixels"])
     ring_kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
@@ -1407,13 +1523,7 @@ def _load_view_masks(
     )
     for object_id, item in decoded.items():
         raw = item["raw"]
-        eroded = cv2.erode(
-            raw.astype(np.uint8),
-            kernel_erode,
-            iterations=int(config["mask"]["erosion_pixels"]),
-        ).astype(bool)
-        positive = eroded.astype(np.float32) * float(config["mask"]["raw_interior_weight"])
-        positive[item["inlier"] & raw] = float(config["mask"]["inlier_weight"])
+        positive = positive_mask_weights(raw, item["inlier"], config["mask"])
         positive *= foreground_surface
         visible_surface |= raw & foreground_surface
         if int(np.count_nonzero(positive)) < int(config["mask"]["minimum_positive_pixels"]):
@@ -1454,8 +1564,8 @@ def _depth_gate(
         return np.zeros(0, dtype=bool)
     points = gaussians.means_m[evidence.indices]
     u, v, z = project_metric(points, frame.T_world_cam, frame.K)
-    ui = np.rint(u).astype(np.int64)
-    vi = np.rint(v).astype(np.int64)
+    ui = np.floor(u).astype(np.int64)
+    vi = np.floor(v).astype(np.int64)
     height, width = frame.depth_size
     inside = (
         (z > float(config["candidate"]["depth_absolute_tolerance_m"]))
@@ -1485,6 +1595,19 @@ def _depth_gate(
     )
     result[selected[valid]] = True
     return result
+
+
+def strong_timestamp_votes(positive, negative, policy):
+    """The same weight AND purity definition for source and virtual captures."""
+    positive, negative = np.asarray(positive), np.asarray(negative)
+    purity = positive / np.maximum(positive + negative, positive + 1e-8)
+    negative_purity = negative / np.maximum(positive + negative, negative + 1e-8)
+    return (
+        (positive >= float(policy['minimum_positive_weight']))
+        & (purity >= float(policy['minimum_per_timestamp_purity'])),
+        (negative >= float(policy['minimum_negative_weight']))
+        & (negative_purity >= float(policy['minimum_per_timestamp_purity'])),
+    )
 
 
 def accumulate_build_evidence(
@@ -1535,6 +1658,8 @@ def accumulate_build_evidence(
                 run, frame, by_object, config
             )
             depth = np.load(frame.depth_path, mmap_mode="r")
+            depth_device = (torch.tensor(np.asarray(depth), device='cuda')
+                            if config['render'].get('depth_gate_device') == 'cuda' else None)
             ids = sorted(decoded)
             view_row = {
                 "image_id": image_id,
@@ -1555,13 +1680,23 @@ def accumulate_build_evidence(
                 weights[..., -1] = total_surface
                 torch.cuda.synchronize()
                 started = time.perf_counter()
-                gradient, alpha, invariant_error = contributor_vjp(
+                depth_bounds = config['mask'].get('contributor_depth_policy') == 'footprint_bounds'
+                pixel_depth = config['mask'].get('contributor_depth_policy') == 'pixel'
+                extra = dict(return_projection=True) if depth_bounds else {}
+                backend = config['render'].get('contributor_backend', 'autograd')
+                if backend != 'autograd':
+                    extra['backend'] = backend
+                if pixel_depth:
+                    extra['depth_policy'] = config['candidate']
+                rendered_evidence = contributor_vjp(
                     gaussians,
                     run,
                     frame,
                     weights,
                     invariant_tolerance,
+                    **extra,
                 )
+                gradient, alpha, invariant_error = rendered_evidence[:3]
                 torch.cuda.synchronize()
                 elapsed = time.perf_counter() - started
                 render_vjp_seconds += elapsed
@@ -1576,11 +1711,35 @@ def accumulate_build_evidence(
                     if not len(item.indices):
                         continue
                     index_gpu = torch.as_tensor(item.indices, dtype=torch.long, device="cuda")
-                    selected = gradient.index_select(0, index_gpu)[
+                    selected_tensor = gradient.index_select(0, index_gpu)[
                         :, [2 * column, 2 * column + 1, channels - 1]
-                    ].float().cpu().numpy()
-                    gate = _depth_gate(gaussians, item, frame, depth, config)
+                    ].float()
+                    if pixel_depth:
+                        # Pixel-wise visibility already made the P/N depth
+                        # decision. A centre-pixel veto would erase valid thin
+                        # footprint contributions a second time.
+                        gate = np.ones(len(item.indices), dtype=bool)
+                    elif depth_device is not None:
+                        from tools.farm_shaper_bridge.depth_evidence import centre_depth_gate
+                        gate_tensor = centre_depth_gate(gaussians.means_m[item.indices],
+                            item.radius_m, frame.T_world_cam, frame.K, depth_device, config['candidate'])
+                        gate = gate_tensor.cpu().numpy()
+                    else:
+                        gate = _depth_gate(gaussians, item, frame, depth, config)
+                    selected = selected_tensor.cpu().numpy()
+                    if item.depth_gate_rejected_views is not None:
+                        item.depth_gate_rejected_views += (
+                            ~gate & np.any(selected > 0, axis=1)
+                        ).astype(np.uint32)
                     selected[~gate] = 0.0
+                    if depth_bounds:
+                        from tools.farm_shaper_bridge.depth_evidence import footprint_depth_gates
+                        keep_p, keep_n = footprint_depth_gates(rendered_evidence[3], item.indices,
+                            item.radius_m, depth_device if depth_device is not None else depth,
+                            weights[..., 2 * column],
+                            weights[..., 2 * column + 1], config['candidate'], run.meters_per_scene_unit)
+                        selected[~keep_p.cpu().numpy(), 0] = 0.
+                        selected[~keep_n.cpu().numpy(), 1] = 0.
                     if negative_evidence_exemption is not None:
                         exempt = np.asarray(negative_evidence_exemption(
                             frame, object_id, item.indices, by_object[object_id]))
@@ -1597,25 +1756,18 @@ def accumulate_build_evidence(
                         buffers[object_id]["visible"], selected[:, 2]
                     )
                 view_row["batches"].append(batch_row)
-                del gradient, alpha, weights
+                del gradient, alpha, weights, rendered_evidence
             timestamp_row["views"].append(view_row)
-            torch.cuda.empty_cache()
+            del depth_device
+            if not config['render'].get('retain_allocator', False):
+                torch.cuda.empty_cache()
 
         build_policy = config["build"]
         for object_id, values in buffers.items():
             item = evidence[object_id]
             positive = values["positive"]
             negative = values["negative"]
-            purity = positive / np.maximum(positive + negative, positive + 1e-8)
-            negative_purity = negative / np.maximum(positive + negative, negative + 1e-8)
-            strong_positive = (
-                (positive >= float(build_policy["minimum_positive_weight"]))
-                & (purity >= float(build_policy["minimum_per_timestamp_purity"]))
-            )
-            strong_negative = (
-                (negative >= float(build_policy["minimum_negative_weight"]))
-                & (negative_purity >= float(build_policy["minimum_per_timestamp_purity"]))
-            )
+            strong_positive, strong_negative = strong_timestamp_votes(positive, negative, build_policy)
             if np.any(item.positive_timestamps[strong_positive] == np.iinfo(np.uint16).max):
                 raise OverflowError("positive physical-timestamp support exceeds uint16")
             if np.any(item.negative_timestamps[strong_negative] == np.iinfo(np.uint16).max):
@@ -1698,6 +1850,16 @@ def build_sparse_claims(
             "claims_rejected_visible_share": rejected_visible_share,
             "median_claim_visible_share": float(np.median(visible_share[accepted])) if len(indices) else 0.0,
             "build_timestamp_count": item.build_timestamp_count,
+            "negative_rejected": int(np.count_nonzero(
+                (item.negative_timestamps > 0)
+                & (item.positive_timestamps.astype(np.int32)
+                   < item.negative_timestamps.astype(np.int32)
+                   + int(policy["minimum_timestamp_margin"]))
+            )),
+            "purity_rejected": int(np.count_nonzero(
+                (item.positive_weight > 0)
+                & (purity < float(policy["minimum_global_purity"]))
+            )),
             "median_claim_purity": float(np.median(purity[accepted])) if len(indices) else 0.0,
             "median_claim_support": float(np.median(support)) if len(indices) else 0.0,
         })
@@ -1719,6 +1881,10 @@ def make_claims(
         minimum_margin=float(policy["minimum_winner_margin"]),
         minimum_ratio=float(policy["minimum_winner_ratio"]),
     )
+    for row, claim in zip(rows, claims, strict=True):
+        row["conflict_rejected"] = int(np.count_nonzero(
+            labels[claim["indices"]] != claim["object_id"]
+        ))
     claimed_indices = np.concatenate([
         np.asarray(row["indices"], dtype=np.int64)
         for row in claims if np.asarray(row["indices"]).size

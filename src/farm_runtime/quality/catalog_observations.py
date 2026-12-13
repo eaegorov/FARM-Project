@@ -132,6 +132,68 @@ def render_memberships(gaussians, run, frame, selections):
     return predicted[0].cpu().numpy()
 
 
+def _membership_columns(count, selections):
+    """One compact column per original row; reject ambiguous ownership."""
+    columns = np.full(count, -1, np.int32)
+    for column, indices in enumerate(selections):
+        indices = np.asarray(indices)
+        if (indices.ndim != 1 or indices.dtype.kind not in 'iu'
+                or np.any(indices >= count) or np.any(indices < 0)
+                or np.any(indices[1:] <= indices[:-1])):
+            raise ValueError('sorted unique original-row membership indices required')
+        if np.any(columns[indices] >= 0):
+            raise ValueError('exclusive original-row ownership required')
+        columns[indices] = column
+    return columns
+
+
+class _MembershipRenderer:
+    """Project/sort a full scene once per view, then rasterize packed features.
+
+    Unselected rows still occlude. The 15-channel batches and gsplat pixel
+    kernel are unchanged; only the dense N-by-channel allocation disappears.
+    """
+
+    def __init__(self, gaussians, run, selections):
+        import torch
+        self.gaussians, self.run = gaussians, run
+        self.columns = torch.as_tensor(
+            _membership_columns(gaussians.count, selections), device='cuda')
+        self.count = len(selections)
+
+    def render(self, frame):
+        import torch
+        from gsplat.cuda._wrapper import (
+            fully_fused_projection, isect_tiles, isect_offset_encode,
+            rasterize_to_pixels)
+        from tools.farm_shaper_bridge import gaussian_lift as lift
+
+        gs, run = self.gaussians, self.run
+        view, intrinsic, h, w = lift.camera_tensors(run, frame)
+        policy = lift.raster_kwargs(gs, run, view, intrinsic, h, w)
+        with torch.inference_mode():
+            batch, camera, ids, radii, means, depth, conics, compensation = fully_fused_projection(
+                gs.means, None, gs.quats, gs.scales, view, intrinsic, w, h,
+                eps2d=policy['eps2d'], packed=True,
+                near_plane=policy['near_plane'], far_plane=policy['far_plane'],
+                radius_clip=policy['radius_clip'], sparse_grad=False,
+                calc_compensations=True, camera_model='pinhole', opacities=gs.opacities)
+            opacity = gs.opacities[ids] * compensation
+            tile = policy['tile_size']
+            tw, th = (w + tile - 1) // tile, (h + tile - 1) // tile
+            _, intersections, flat = isect_tiles(means, radii, depth, tile, tw, th,
+                segmented=False, packed=True, n_images=1,
+                image_ids=batch + camera, gaussian_ids=ids)
+            offsets = isect_offset_encode(intersections, 1, tw, th).reshape(1, th, tw)
+            columns = self.columns[ids]
+            for begin in range(0, self.count, 15):
+                feature = (columns[:, None] == torch.arange(
+                    begin, min(begin + 15, self.count), device='cuda')).float()
+                predicted, _ = rasterize_to_pixels(means, conics, feature, opacity,
+                    w, h, tile, offsets, flat, backgrounds=None, packed=True, absgrad=False)
+                yield predicted[0].cpu().numpy()
+
+
 def build_observation_evidence(catalog_path, catalog, geometry, bank, *, excluded_timestamps=()):
     """Build evidence only from verified masks already supplied to native lifting.
 
@@ -192,6 +254,7 @@ def build_observation_evidence(catalog_path, catalog, geometry, bank, *, exclude
     if ply.count != catalog['source_gaussian_count']:
         raise ValueError('Gaussian source row count mismatch')
     gaussians = lift.load_gaussians(ply, run.meters_per_scene_unit) if ids else None
+    renderer = _MembershipRenderer(gaussians, run, [selections[i] for i in ids]) if ids else None
     lookup = np.array([i.bit_count() for i in range(256)], np.uint8)
     witnesses, frame_rows = [], []
     alpha = config['heldout']['alpha_threshold']
@@ -199,10 +262,9 @@ def build_observation_evidence(catalog_path, catalog, geometry, bank, *, exclude
     for image_id in sorted(masks_by_frame, key=lambda i: frames[i].source_image):
         frame = frames[image_id]
         layers = []
-        for begin in range(0, len(ids), 15):
-            batch = ids[begin:begin+15]
-            predicted = render_memberships(gaussians, run, frame, [selections[i] for i in batch])
-            layers.extend((predicted[...,j] >= alpha) & ~exclusions[image_id] for j in range(len(batch)))
+        for predicted in renderer.render(frame) if renderer is not None else ():
+            layers.extend((predicted[...,j] >= alpha) & ~exclusions[image_id]
+                          for j in range(predicted.shape[-1]))
         fitting = set()
         if layers:
             projected = np.asarray(layers)

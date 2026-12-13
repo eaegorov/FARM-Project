@@ -1,6 +1,6 @@
 """Audit broad source-image regions before treating them as inventory objects.
 
-Only independently confirmed floor/ground selections are routed to context.
+Only independently confirmed building surfaces are routed to context.
 No point is relabelled as another object, deleted, or grown. Small/uncertain
 selections and whole equipment assemblies retain their exact prior records.
 """
@@ -39,6 +39,11 @@ FLOOR_MODIFIERS = frozenset({
     'dirt', 'gravel', 'bare', 'painted', 'polished', 'textured', 'rough',
     'smooth', 'worn', 'dirty', 'wet', 'dry', 'indoor', 'outdoor', 'interior',
     'exterior', 'industrial', 'warehouse', 'factory',
+})
+BUILDING_MODIFIERS = FLOOR_MODIFIERS | frozenset({
+    'plaster', 'plastered', 'drywall', 'gypsum', 'glass', 'metal',
+    'corrugated', 'block', 'cinder', 'suspended',
+    'white', 'gray', 'grey', 'black', 'brown', 'red', 'blue', 'beige', 'yellow',
 })
 
 
@@ -88,21 +93,54 @@ def validate_response(raw, ids):
     return result
 
 
-def route_floor(views, response):
+def is_building_surface_name(label, surface):
+    if surface in ('floor', 'ground'):
+        return is_floor_name(label)
+    if surface not in ('wall', 'ceiling') or not isinstance(label, str) or len(label) > 120:
+        return False
+    words = ' '.join(label.casefold().replace('_', ' ').replace('-', ' ').split()).split()
+    for noun in ((surface,), (surface, 'surface'), (surface, 'region')):
+        modifiers = words[:-len(noun)]
+        if (tuple(words[-len(noun):]) == noun and len(modifiers) <= 3
+                and all(word in BUILDING_MODIFIERS for word in modifiers)):
+            return True
+    return False
+
+
+def confirmed_surface(views, response):
     if len(views) != 2 or len({v['physical_timestamp'] for v in views}) != 2:
-        return False
-    if any(v['mask_fraction'] < MINIMUM_IMAGE_FRACTION for v in views):
-        return False
+        return None
+    if any(not np.isfinite(v['mask_fraction']) or not MINIMUM_IMAGE_FRACTION <= v['mask_fraction'] <= 1
+           for v in views):
+        return None
     if response.get('validation_error') or not response.get('parsed'):
-        return False
+        return None
     try:
         parsed = validate_response(json.dumps(response['parsed']), [v['image_id'] for v in views])
     except (TypeError, ValueError, KeyError):
-        return False
-    return all(v['role'] == 'building_surface' and v['surface'] in ('floor','ground')
+        return None
+    if not all(v['role'] == 'building_surface'
                and v['confidence'] == 'high'
-               and is_floor_name(v['label'])
-               for v in parsed['views'])
+               and is_building_surface_name(v['label'], v['surface'])
+               for v in parsed['views']):
+        return None
+    kinds = {'floor' if v['surface'] in ('floor', 'ground') else v['surface']
+             for v in parsed['views']}
+    return kinds.pop() if len(kinds) == 1 else None
+
+
+def route_floor(views, response):
+    # Historical public name is retained for existing saved-response consumers.
+    return confirmed_surface(views, response) is not None
+
+
+def context_record(obj, surface):
+    if surface not in ('floor', 'wall', 'ceiling'):
+        raise ValueError('independently confirmed building surface required')
+    return dict(object_id=obj['object_id'], role='scene_surface_hypothesis',
+                label=f'{surface} region', caption=f'The selected region covers part of the {surface}.',
+                physical_role_validated=False, prior_object_record=deepcopy(obj),
+                native_gaussians=obj['native_gaussians'])
 
 
 def observations(catalog, path):
@@ -174,7 +212,7 @@ def export(catalog_path, model_path, output):
     validate_instance_bank(bank,source_count=catalog['source_gaussian_count'])
     if set(bank)!={'object_ids','indptr','indices','confidence','timestamp_support'}:
         raise ValueError('unrecognized native bank columns')
-    result=deepcopy(catalog);reviews=[];routed=[];reviewer=None
+    result=deepcopy(catalog);reviews=[];routed=[];reviewer=None;surfaces={}
     output.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.region-audit-',dir=output.parent) as tmp:
         stage=Path(tmp)/'result';stage.mkdir();(stage/'views').mkdir()
@@ -190,16 +228,15 @@ def export(catalog_path, model_path, output):
                     reviewer=LocalObjectReviewer(model_path)
                 answer=reviewer.ask(PROMPT,images,[v['image_id'] for v in views],validate_response,max_new_tokens=330)
                 audit['response']=answer;audit['routed_to_context']=route_floor(views,answer)
-                if audit['routed_to_context']:routed.append(obj['object_id'])
+                if audit['routed_to_context']:
+                    routed.append(obj['object_id'])
+                    surfaces[obj['object_id']] = confirmed_surface(views, answer)
             reviews.append(audit)
         retained,context=partition(catalog,bank,routed)
         context_rows=[]
         for obj in result['objects']:
             if obj['object_id'] in routed:
-                context_rows.append(dict(object_id=obj['object_id'],role='scene_surface_hypothesis',
-                     label='floor region',caption='The selected region covers part of the floor.',
-                     physical_role_validated=False,prior_object_record=deepcopy(obj),
-                     native_gaussians=obj['native_gaussians']))
+                context_rows.append(context_record(obj, surfaces[obj['object_id']]))
             elif obj.get('alternative_scope'):
                 obj['alternative_scope']['bank']=describe_file(resolve_catalog_file(obj['alternative_scope']['bank'],catalog_path))
         result['objects']=[o for o in result['objects'] if o['object_id'] not in routed]

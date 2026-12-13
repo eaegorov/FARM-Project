@@ -77,6 +77,14 @@ class ConfirmationTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(keep, [True, True, False])
 
+    def test_certified_native_layer_survives_without_anchoring_source_island(self):
+        xyz = np.array([[0, 0, 0], [0.01, 0, 0], [4, 0, 0], [4.01, 0, 0]])
+        keep = connected_additions(
+            xyz, np.full(4, 0.05), [True, True, False, False], 2,
+            certified=[False, False, True, False],
+        )
+        np.testing.assert_array_equal(keep, [True, True, True, False])
+
     def test_extension_preserves_sources_and_identity(self):
         a, b = inputs()
         verify_extension(a, b)

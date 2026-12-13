@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import binary_dilation, binary_erosion
+from farm_runtime.binary_morphology import binary_dilation4 as binary_dilation, binary_erosion4 as binary_erosion
 
 from farm_runtime.angular_discovery import rotate_image
 from farm_runtime.native_object_geometry import fit_native_obb
@@ -23,7 +23,7 @@ from farm_runtime.quality.mask_refinement import checked_file
 from farm_runtime.quality.proposal_geometry import read_masks, read_observations
 from farm_runtime.quality.surface_evidence import SurfaceInputs
 from farm_runtime.quality.registered_frames import extension_kwargs
-from farm_runtime.quality_baseline import describe_file, write_json
+from farm_runtime.quality_baseline import describe_file, json_digest, write_json
 from tools.farm_shaper_bridge import gaussian_lift as lift
 from tools.farm_shaper_bridge.common import (
     Frame,
@@ -37,6 +37,189 @@ from tools.farm_shaper_bridge.lift_refinement import (
     refine_connected_claims,
     apply_provisional_geometry_gate,
 )
+
+
+def _pack_evidence(evidence, object_rows):
+    ids = sorted(evidence)
+    items = [evidence[oid] for oid in ids]
+    ptr = np.r_[0, np.cumsum([len(item.indices) for item in items])].astype(np.int64)
+    arrays = dict(object_ids=np.asarray(ids, np.int32), indptr=ptr,
+                  build_timestamp_count=np.asarray(
+                      [item.build_timestamp_count for item in items], np.int64))
+    for field, dtype in (
+        ("indices", np.int64), ("positive_weight", np.float32),
+        ("negative_weight", np.float32), ("visible_weight", np.float32),
+        ("positive_timestamps", np.uint16), ("negative_timestamps", np.uint16),
+    ):
+        arrays[field] = (np.concatenate([getattr(item, field) for item in items])
+                         if items else np.empty(0, dtype=dtype))
+    arrays["depth_gate_rejected_views"] = (
+        np.concatenate([
+            item.depth_gate_rejected_views if item.depth_gate_rejected_views is not None
+            else np.zeros(len(item.indices), np.uint32) for item in items
+        ]) if items else np.empty(0, np.uint32)
+    )
+    arrays["radius_m"] = (np.concatenate([item.radius_m for item in items])
+                          if items else np.empty(0, np.float32))
+    rows = {r["object_id"]: r for r in object_rows}
+    counter_names = ("depth_gate_rejected", "negative_rejected",
+                     "purity_rejected", "conflict_rejected")
+    arrays["rejection_counts"] = np.asarray([
+        [int(np.count_nonzero(
+            arrays["depth_gate_rejected_views"][ptr[i]:ptr[i + 1]])),
+         *[rows[oid][key] for key in counter_names[1:]]]
+        for i, oid in enumerate(ids)
+    ], np.uint64).reshape(len(ids), 4)
+    return arrays
+
+
+def save_evidence(path, evidence, means_m, *, source_input, source_ply, config,
+                  split, mode, object_rows, measurement_evidence=None, measurement_rows=(),
+                  evidence_origin='source_render', coordinate_indices=None):
+    """Persist lossless evidence and sparse coordinates, never a PLY copy.
+
+    Recovery can replace the candidate domain and depth policy. Preserve the
+    original measurement only for those changed objects, in the same archive,
+    so confirmation planning still matches its former pre-recovery GPU pass.
+    """
+    if evidence_origin not in ('source_render', 'bounded_virtual_peeling'):
+        raise ValueError('known evidence origin required')
+    arrays = _pack_evidence(evidence, object_rows)
+    overrides = {oid: item for oid, item in (measurement_evidence or {}).items()
+                 if item is not evidence[oid]}
+    extra_indices = np.empty(0, np.int64)
+    if overrides:
+        extra = _pack_evidence(overrides, measurement_rows)
+        extra_indices = extra['indices']
+        arrays.update({"measurement_" + key: value for key, value in extra.items()})
+    point_indices = np.union1d(arrays["indices"], extra_indices)
+    ownership_coordinates = np.empty(0, np.int64)
+    if coordinate_indices is not None:
+        coordinates = np.asarray(coordinate_indices)
+        if (coordinates.ndim != 1 or coordinates.dtype.kind not in 'iu'
+                or np.any(coordinates < 0) or np.any(coordinates >= len(means_m))):
+            raise ValueError('original-row coordinate IDs required')
+        ownership_coordinates = np.setdiff1d(coordinates, point_indices).astype(np.int64)
+        point_indices = np.union1d(point_indices, ownership_coordinates)
+    arrays['ownership_coordinate_indices'] = ownership_coordinates
+    arrays.update(point_indices=point_indices, points_m=means_m[point_indices])
+    metadata = dict(
+        schema="farm.object-evidence.v1", source_input=source_input,
+        evidence_origin=evidence_origin,
+        source_ply_sha256=source_ply["sha256"], config_sha256=json_digest(config),
+        source_gaussian_count=len(means_m), split=split, mode=mode,
+        rejection_counters=["depth_gate_rejected", "negative_rejected", "purity_rejected", "conflict_rejected"],
+        measurement_override_ids=sorted(overrides),
+        ownership_coordinate_count=len(ownership_coordinates),
+        ownership_coordinates_are_measurements=False,
+        depth_counter_unit="candidate rows rejected in at least one source view with nonzero contribution",
+        counters_overlap=True, timestamp_aggregation="maximum within capture, sum across captures",
+    )
+    arrays["metadata"] = np.asarray(json.dumps(metadata, sort_keys=True))
+    np.savez_compressed(path, **arrays)
+    return describe_file(path)
+
+
+def load_evidence(record, run, manifest, config, *, source_input, mode="exclusions_on",
+                  for_confirmation=False, expected_origin='source_render'):
+    """Read a SHA-bound CPU cache; reject legacy/mismatched caches explicitly."""
+    if not record:
+        raise ValueError("saved ObjectEvidence required; rerun native with evidence export")
+    with np.load(checked_file(record), allow_pickle=False) as archive:
+        metadata = json.loads(str(archive["metadata"].item()))
+        arrays = {key: archive[key] for key in archive.files if key != "metadata"}
+    if (
+        metadata.get("schema") != "farm.object-evidence.v1"
+        or metadata.get("source_input") != source_input
+        or metadata.get("source_ply_sha256") != manifest["source_ply"]["sha256"]
+        or metadata.get("config_sha256") != json_digest(config)
+        or metadata.get("split") != manifest["split"]
+        or metadata.get("mode") != mode
+        or metadata.get('evidence_origin', 'source_render') != expected_origin
+        or (for_confirmation and expected_origin != 'source_render')
+    ):
+        raise ValueError("ObjectEvidence input/config/PLY/split/mode binding changed")
+    count = metadata["source_gaussian_count"]
+    result = _unpack_evidence(arrays, run, manifest, count, sorted(o.object_id for o in run.objects))
+    overrides = metadata.get('measurement_override_ids', [])
+    if (not isinstance(overrides, list) or overrides != sorted(set(overrides))
+            or not set(overrides) <= result.keys()):
+        raise ValueError('invalid ObjectEvidence measurement overrides')
+    extra_indices = np.empty(0, np.int64)
+    if overrides:
+        extra = {key.removeprefix('measurement_'): value for key, value in arrays.items()
+                 if key.startswith('measurement_')}
+        original = _unpack_evidence(extra, run, manifest, count, overrides)
+        extra_indices = extra['indices']
+        if for_confirmation:
+            result.update(original)
+    elif any(key.startswith('measurement_') for key in arrays):
+        raise ValueError('unbound ObjectEvidence measurement overrides')
+    point_ids, points = arrays["point_indices"], arrays["points_m"]
+    ownership_coordinates = arrays.get('ownership_coordinate_indices', np.empty(0, np.int64))
+    if (ownership_coordinates.dtype != np.int64 or ownership_coordinates.ndim != 1
+            or len(ownership_coordinates) != metadata.get('ownership_coordinate_count', 0)
+            or np.any(ownership_coordinates < 0) or np.any(ownership_coordinates >= count)
+            or np.any(np.diff(ownership_coordinates) <= 0)):
+        raise ValueError('invalid ownership coordinate domain')
+    if (point_ids.dtype != np.int64 or not np.array_equal(
+            point_ids, np.union1d(np.union1d(arrays['indices'], extra_indices), ownership_coordinates))
+            or points.dtype not in (np.float32, np.float64)
+            or points.shape != (len(point_ids), 3) or not np.isfinite(points).all()):
+        raise ValueError("invalid ObjectEvidence coordinates")
+    return result, point_ids, points
+
+
+def _unpack_evidence(arrays, run, manifest, count, expected_ids):
+    ids, ptr, indices = (arrays[k] for k in ("object_ids", "indptr", "indices"))
+    if (
+        type(count) is not int or count < 0
+        or ids.dtype != np.int32 or ids.ndim != 1
+        or ids.tolist() != expected_ids
+        or len(np.unique(ids)) != len(ids)
+        or ptr.dtype != np.int64 or ptr.shape != (len(ids) + 1,)
+        or ptr[0] != 0 or ptr[-1] != len(indices) or np.any(np.diff(ptr) < 0)
+        or indices.dtype != np.int64 or indices.ndim != 1
+        or np.any(indices < 0) or np.any(indices >= count)
+    ):
+        raise ValueError("invalid ObjectEvidence candidate CSR")
+    for key, dtype in (
+        ("positive_weight", np.float32), ("negative_weight", np.float32),
+        ("visible_weight", np.float32), ("positive_timestamps", np.uint16),
+        ("negative_timestamps", np.uint16), ("depth_gate_rejected_views", np.uint32),
+    ):
+        value = arrays[key]
+        if (value.dtype != dtype or value.shape != indices.shape
+                or not np.isfinite(value).all() or np.any(value < 0)):
+            raise ValueError(f"invalid ObjectEvidence {key}")
+    radius = arrays["radius_m"]
+    if (radius.dtype.kind != "f" or radius.shape != indices.shape
+            or not np.isfinite(radius).all() or np.any(radius < 0)):
+        raise ValueError("invalid ObjectEvidence radii")
+    counts = arrays["build_timestamp_count"]
+    if counts.dtype != np.int64 or counts.shape != ids.shape or np.any(counts < 0):
+        raise ValueError("invalid ObjectEvidence capture counts")
+    rejected = arrays["rejection_counts"]
+    if rejected.dtype != np.uint64 or rejected.shape != (len(ids), 4):
+        raise ValueError("invalid ObjectEvidence rejection counters")
+    splits = {r["object_id"]: r for r in manifest["split"]["objects"]}
+    objects = {o.object_id: o for o in run.objects}
+    result = {}
+    for i, oid in enumerate(ids):
+        part = slice(ptr[i], ptr[i + 1])
+        if (np.any(np.diff(indices[part]) <= 0)
+                or counts[i] != len(splits[int(oid)]["build_timestamps"])
+                or any(np.any(arrays[k][part] > counts[i])
+                       for k in ("positive_timestamps", "negative_timestamps"))):
+            raise ValueError("ObjectEvidence row order or physical support changed")
+        result[int(oid)] = lift.ObjectEvidence(
+            obj=objects[int(oid)], indices=indices[part], radius_m=radius[part],
+            build_timestamp_count=int(counts[i]),
+            **{k: arrays[k][part] for k in (
+                "positive_weight", "negative_weight", "visible_weight",
+                "positive_timestamps", "negative_timestamps", "depth_gate_rejected_views")},
+        )
+    return result
 
 
 def write_native_mask(path, mask, shape, erosion_pixels):
@@ -213,6 +396,15 @@ def prepare(validation_path, config, output):
     )
 
 
+def geometry_preparation_policy(config, world_up):
+    root = Path(__file__).resolve().parents[3]
+    sources = [Path(__file__).resolve(), root / 'src/farm_runtime/obb_proposals.py',
+               root / 'src/farm_runtime/native_object_geometry.py',
+               root / 'scripts/geometry/refine_farm_object_geometry.py']
+    return dict(config_sha256=json_digest(config), world_up=[float(x) for x in world_up],
+                numpy_version=np.__version__, producer_sources=[describe_file(p) for p in sources])
+
+
 def prepare_geometry(
     geometry_path,
     config,
@@ -222,6 +414,7 @@ def prepare_geometry(
     *,
     recovery_validation=None,
     recovery_supplements=(),
+    exclude_capture_ids=(),
 ):
     """Freeze observed multi-timestamp groups without inventing validation data.
 
@@ -241,6 +434,17 @@ def prepare_geometry(
             raise ValueError("recovery cohort must contain at most 16 groups")
     else:
         inputs = SurfaceInputs(geometry_path)
+    from farm_runtime.quality.scene_profile import capture_partition
+
+    partition = capture_partition(
+        json.loads(inputs.frames_path.read_text()), exclude_capture_ids
+    )
+    excluded = set(partition["excluded_capture_ids"])
+    consumed = set(inputs.observations) | set(inputs.transients) | set(extra)
+    if excluded and not consumed <= inputs.frames.keys():
+        raise ValueError("trusted registration required for capture exclusion")
+    if excluded and any(str(inputs.frames[name]["frame_id"]) in excluded for name in consumed):
+        raise ValueError("excluded physical capture leaked into geometry/discovery")
     if (
         inputs.geometry.get("schema") != "farm.proposal-surface-association.v1"
         or inputs.geometry.get("release_eligible") is not False
@@ -334,7 +538,7 @@ def prepare_geometry(
                 raise ValueError("duplicate group/frame observation")
             observations[oid, name] = obs
             source_rows[name] = extra[name]
-    return _prepare_native(
+    result = _prepare_native(
         inputs,
         selection,
         observations,
@@ -351,7 +555,47 @@ def prepare_geometry(
             if recovery_supplements
             else []
         ),
+        capture_roles=partition if excluded else None,
     )
+    result[2]['geometry_preparation'] = geometry_preparation_policy(config, world_up)
+    write_json(output / 'manifest.json', result[2])
+    return result
+
+
+def prepare_cached_geometry(path, geometry, config, output, world_up, group_ids,
+                            *, exclude_capture_ids=()):
+    """Select groups from an exact earlier preparation without copying masks."""
+    original = describe_file(path)
+    _, _, manifest = load_prepared(path)
+    policy = geometry_preparation_policy(config, world_up)
+    if (manifest.get('source_geometry') != describe_file(geometry)
+            or manifest.get('geometry_preparation') != policy):
+        raise ValueError('cached geometry/config/world-up binding differs')
+    excluded = set(manifest.get('capture_partition', {}).get('excluded_capture_ids', []))
+    if excluded != set(exclude_capture_ids):
+        raise ValueError('cached physical capture partition differs')
+    objects = {row['object_id']: row for row in manifest['objects']}
+    chosen = list(objects) if group_ids is None else list(group_ids)
+    if not chosen or len(set(chosen)) != len(chosen) or not set(chosen) <= objects.keys():
+        raise ValueError('unique prepared object groups required')
+    frame_ids = {row['image_id'] for oid in chosen for row in objects[oid]['masks']}
+    frames = [row for row in manifest['frames'] if row['image_id'] in frame_ids]
+    renumber = {row['image_id']: i for i, row in enumerate(frames)}
+    selected_objects = [dict(objects[oid], masks=[dict(row, image_id=renumber[row['image_id']])
+                        for row in objects[oid]['masks']]) for oid in chosen]
+    split_rows = {row['object_id']: row for row in manifest['split']['objects']}
+    selected_split = dict(manifest['split'],
+        objects=[split_rows[oid] for oid in chosen],
+        build_timestamps=sorted({str(row['physical_timestamp_ns']) for row in frames}, key=int))
+    selected = dict(manifest, objects=selected_objects,
+        frames=[dict(row, image_id=renumber[row['image_id']]) for row in frames],
+        split=selected_split, prepared_from=original)
+    if describe_file(path) != original:
+        raise ValueError('cached native input changed while selecting groups')
+    output.mkdir(parents=True)
+    target = output / 'manifest.json'
+    write_json(target, selected)
+    return load_prepared(target)
 
 
 def freeze_source_ply(record):
@@ -405,6 +649,7 @@ def _prepare_native(
     *,
     source_validation=None,
     recovery_validations=(),
+    capture_roles=None,
 ):
     prep_path = getattr(
         inputs, "prep_manifest_path", inputs.frames_path.parent / "run_manifest.json"
@@ -422,6 +667,11 @@ def _prepare_native(
     rgbd = prep["fingerprint_payload"]["config"]
     groups = {g["id"]: g for g in inputs.geometry["groups"]}
     source_ply = freeze_source_ply(prep["fingerprint_payload"]["inputs"]["ply"])
+    if capture_roles and any(
+        str(inputs.frames[name]["frame_id"]) in capture_roles["excluded_capture_ids"]
+        for name in source_rows
+    ):
+        raise ValueError("excluded physical capture leaked into native observations")
     output.mkdir(parents=True)
     (output / "masks").mkdir()
     (output / "exclusions").mkdir()
@@ -555,7 +805,7 @@ def _prepare_native(
             dict(
                 object_id=oid,
                 build_timestamps=timestamps,
-                heldout_timestamps=[],
+                heldout_timestamps=(capture_roles or {}).get("heldout_timestamps", []),
                 strict_eligible=False,
                 eligibility="development_build_only",
             )
@@ -567,7 +817,7 @@ def _prepare_native(
         raise ValueError("scene scale mismatch")
     split = dict(
         build_timestamps=sorted({f.physical_timestamp for f in frames}, key=int),
-        heldout_timestamps=[],
+        heldout_timestamps=(capture_roles or {}).get("heldout_timestamps", []),
         objects=split_rows,
     )
     manifest = dict(
@@ -597,8 +847,9 @@ def _prepare_native(
         frames=frame_rows,
         objects=object_rows,
         split=split,
+        **(dict(capture_partition=capture_roles) if capture_roles else {}),
         meters_per_scene_unit=scale,
-        mask_resampling="nearest binary 640-grid to native registered depth grid; no new detail inferred",
+        mask_resampling="nearest binary observation grid to native registered depth grid; no new detail inferred",
         inlier_semantics="2D eroded mask interior; not independent 3D inlier ground truth",
         closed_test_opened=False,
         release_eligible=False,
@@ -644,6 +895,19 @@ def load_prepared(path):
         ):
             raise ValueError("native registered extension binding changed")
     index = json.loads(checked_file(manifest["source_frames"]).read_text())
+    if manifest.get("capture_partition"):
+        from farm_runtime.quality.scene_profile import capture_partition
+
+        partition = capture_partition(
+            index, manifest["capture_partition"]["excluded_capture_ids"]
+        )
+        excluded_names = {f["source_image"] for f in index["frames"]
+                          if str(f["frame_id"]) in partition["excluded_capture_ids"]}
+        if (partition != manifest["capture_partition"]
+                or partition["heldout_timestamps"] != manifest["split"]["heldout_timestamps"]
+                or set(partition["heldout_timestamps"]) & set(manifest["split"]["build_timestamps"])
+                or any(f["name"] in excluded_names for f in manifest["frames"])):
+            raise ValueError("native capture holdout changed or leaked")
     prep = json.loads(checked_file(manifest["source_prep_manifest"]).read_text())
     config = prep["fingerprint_payload"]["config"]
     registered = {f["source_image"]: f for f in index["frames"]}
@@ -843,6 +1107,9 @@ def main(argv=None):
         "--geometry", type=Path, help="Freeze geometric groups directly"
     )
     parser.add_argument("--group-id", type=int, action="append")
+    parser.add_argument('--prepared-input', type=Path,
+                        help='Reuse an exact earlier geometry preparation, selecting the requested groups')
+    parser.add_argument("--exclude-capture-ids", nargs="*", default=[])
     parser.add_argument("--world-up", type=float, nargs=3)
     parser.add_argument("--recovery-validation", type=Path)
     parser.add_argument("--recovery-supplement", type=Path, action="append", default=[])
@@ -850,6 +1117,8 @@ def main(argv=None):
     for name in ("ply", "config", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument('--reuse-evidence-from', type=Path,
+                        help='Reuse exact append-only capture evidence from an earlier native manifest')
     parser.add_argument(
         "--mode", choices=("both", "exclusions_on", "exclusions_off"), default="both"
     )
@@ -860,6 +1129,10 @@ def main(argv=None):
         help="Preserve up to 16 nested scope hypotheses from cached VJP",
     )
     args = parser.parse_args(argv)
+    if args.prepared_input and (not args.geometry or args.recovery_validation or args.recovery_supplement):
+        raise ValueError('cached preparation requires geometry without new recovery observations')
+    if args.reuse_evidence_from and args.mode != 'exclusions_on':
+        raise ValueError('incremental lift requires --mode exclusions_on')
     if args.output.exists():
         raise ValueError("new output required")
     if bool(args.geometry) != bool(args.world_up) or (
@@ -872,6 +1145,8 @@ def main(argv=None):
         raise ValueError("recovery supplements require a primary validation")
     if args.recovery_validation and not args.geometry:
         raise ValueError("--recovery-validation requires --geometry")
+    if args.exclude_capture_ids and args.validation:
+        raise ValueError("capture holdout requires fresh geometry or a partitioned native input")
     if not 0 <= args.scope_alternative_budget <= 16:
         raise ValueError("scope alternative budget must be from 0 to 16")
     started = time.monotonic()
@@ -879,16 +1154,26 @@ def main(argv=None):
     args.output.mkdir(parents=True)
     if args.input:
         run, split, input_manifest = load_prepared(args.input)
+        if args.exclude_capture_ids and not set(args.exclude_capture_ids) <= set(
+            input_manifest.get("capture_partition", {}).get("excluded_capture_ids", [])
+        ):
+            raise ValueError("cannot retrofit capture holdout onto an existing native input")
         input_path = args.input
     elif args.geometry:
-        run, split, input_manifest = prepare_geometry(
+        prepare_function = prepare_cached_geometry if args.prepared_input else prepare_geometry
+        prefix = (args.prepared_input,) if args.prepared_input else ()
+        recovery = ({} if args.prepared_input else dict(
+            recovery_validation=args.recovery_validation,
+            recovery_supplements=args.recovery_supplement))
+        run, split, input_manifest = prepare_function(
+            *prefix,
             args.geometry,
             config,
             args.output / "input",
             args.world_up,
             args.group_id,
-            recovery_validation=args.recovery_validation,
-            recovery_supplements=args.recovery_supplement,
+            **recovery,
+            exclude_capture_ids=args.exclude_capture_ids,
         )
         input_path = args.output / "input" / "manifest.json"
     else:
@@ -933,12 +1218,18 @@ def main(argv=None):
         tick = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
         evidence, candidates = lift.build_candidates(variant, gaussians, split, config)
-        build_rows, timing = lift.accumulate_build_evidence(
-            gaussians, variant, split, evidence, config
-        )
+        incremental = None
+        if args.reuse_evidence_from:
+            from farm_runtime.quality.incremental_lift import measure_with_previous
+            build_rows, timing, incremental = measure_with_previous(args.reuse_evidence_from,
+                gaussians, variant, split, input_manifest, evidence, config, mode)
+        else:
+            build_rows, timing = lift.accumulate_build_evidence(
+                gaussians, variant, split, evidence, config)
         owner, confidence, support, object_rows, conflicts, blocked = lift.make_claims(
             evidence, table.count, config
         )
+        measurement_evidence, measurement_rows = dict(evidence), object_rows
         contributor_recovery = None
         if config["candidate"].get("rendered_recovery_budget", 0):
             from farm_runtime.quality.contributor_recovery import (
@@ -973,6 +1264,41 @@ def main(argv=None):
         owner, confidence, support, geometry = apply_provisional_geometry_gate(
             owner, confidence, support, object_rows, table.count, config
         )
+        containment, residual_review = None, None
+        if config.get("scope", {}).get("defer_conflict_residuals", False):
+            from farm_runtime.quality.scope_assembly import defer_conflict_residuals
+            from farm_runtime.quality.scope_ownership import current_scope_containment
+            containment = current_scope_containment(variant, split, evidence.keys())
+            owner, confidence, support, review_bank, requests = defer_conflict_residuals(
+                evidence, owner, confidence, support, config, containment[1])
+            np.savez_compressed(dest / "scope_review_bank.npz", **review_bank)
+            residual_review = dict(schema="farm.conflict-residual-review.v1",
+                requests=requests, bank=describe_file(dest / "scope_review_bank.npz"),
+                physical_relation="unresolved", ownership_transferred=False,
+                claims_preserved_in_evidence=True, closed_test_opened=False)
+        from tools.farm_shaper_bridge.peeling_lift import apply_peeling
+        peeling_evidence, peeling_source_evidence = {}, {}
+        owner, confidence, support, peeling = apply_peeling(
+            gaussians, variant, split, evidence, owner, confidence, support, config,
+            blocked_indices=blocked, evidence_sink=peeling_evidence,
+            source_evidence_sink=peeling_source_evidence)
+        peeling_record, peeling_source_record = None, None
+        if peeling_source_evidence:
+            peeling_source_record = save_evidence(
+                dest / 'peeling_source_evidence.npz', peeling_source_evidence,
+                gaussians.means_m, source_input=describe_file(input_path), source_ply=source,
+                config=config, split=split, mode=mode,
+                object_rows=[dict(object_id=oid, negative_rejected=int(np.count_nonzero(
+                    item.negative_timestamps)), purity_rejected=0, conflict_rejected=0)
+                    for oid, item in peeling_source_evidence.items()],
+                evidence_origin='source_render')
+        if peeling is not None:
+            peeling_record = save_evidence(dest / 'peeling_evidence.npz', peeling_evidence,
+                gaussians.means_m, source_input=describe_file(input_path), source_ply=source,
+                config=config, split=split, mode=mode,
+                object_rows=[dict(object_id=oid, negative_rejected=0, purity_rejected=0,
+                                  conflict_rejected=0) for oid in peeling_evidence],
+                evidence_origin='bounded_virtual_peeling')
         bank = build_verified_csr(owner, confidence, support)
         np.savez_compressed(dest / "proposal_bank.npz", **bank)
         alternatives = None
@@ -990,6 +1316,7 @@ def main(argv=None):
                 args.scope_alternative_budget,
                 run=variant,
                 split=split,
+                containment=containment,
             )
         native_geometry = []
         for obj in run.objects:
@@ -1025,8 +1352,20 @@ def main(argv=None):
             geometry_gate=geometry,
             native_geometry=native_geometry,
             bank=describe_file(dest / "proposal_bank.npz"),
+            evidence=save_evidence(
+                dest / "evidence.npz", evidence, gaussians.means_m,
+                source_input=describe_file(input_path), source_ply=source,
+                config=config, split=split, mode=mode, object_rows=object_rows,
+                measurement_evidence=measurement_evidence, measurement_rows=measurement_rows,
+                coordinate_indices=bank['indices'],
+            ),
             scope_alternatives=alternatives,
+            conflict_residual_review=residual_review,
             contributor_recovery=contributor_recovery,
+            peeling=peeling,
+            peeling_evidence=peeling_record,
+            peeling_source_evidence=peeling_source_record,
+            incremental=incremental,
             visuals=visuals,
             closed_test_opened=False,
             release_eligible=False,
@@ -1046,7 +1385,7 @@ def main(argv=None):
             ),
             flush=True,
         )
-        del evidence, owner, confidence, support, bank
+        del evidence, measurement_evidence, owner, confidence, support, bank
         torch.cuda.empty_cache()
     write_json(
         args.output / "manifest.json",

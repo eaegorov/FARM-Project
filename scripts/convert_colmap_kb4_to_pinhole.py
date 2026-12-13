@@ -1056,15 +1056,46 @@ def remap_source_images(images_root: Path, output_root: Path, work_root: Path,
     stats_dir = work_root / "image_stats"
     stats_dir.mkdir(parents=True, exist_ok=True)
     cv2.setNumThreads(1)
+    # A source ID alone does not identify a conversion. In particular a prior
+    # centre-only checkpoint cannot satisfy a later five-view request. Bind the
+    # actual maps too: names alone miss changed FOV, calibration and output grid.
+    map_identity = {}
+    for key, maps in remaps.items():
+        map_identity[key] = [
+            dict(shape=list(array.shape), dtype=array.dtype.str,
+                 sha256=hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest())
+            for array in maps
+        ]
 
     def convert_one(source_id: int) -> List[Dict[str, object]]:
-        checkpoint = stats_dir / f"{source_id}.json"
-        if checkpoint.is_file():
-            cached = json.loads(checkpoint.read_text(encoding="utf-8"))
-            if all((output_root / row["name"]).is_file() for row in cached):
-                return cached
         source = source_images[source_id]
         source_path = _safe_relative_source_path(images_root, source.name)
+        identity = dict(
+            source_path=str(source_path.resolve()), source_sha256=_sha256_file(source_path),
+            camera_size=[cameras[source.camera_id].width, cameras[source.camera_id].height],
+            opencv_version=cv2.__version__,
+            views=[dict(name=names[(source_id, view.name)],
+                        maps=map_identity[(source.camera_id, view.name)]) for view in views],
+            interpolation=interpolation, extension=extension,
+            png_compression=png_compression, jpeg_quality=jpeg_quality,
+        )
+        checkpoint = stats_dir / f"{source_id}.json"
+        if checkpoint.is_file():
+            try:
+                cached = json.loads(checkpoint.read_text(encoding="utf-8"))
+                rows = cached.get("rows") if isinstance(cached, dict) else None
+                expected = [names[(source_id, view.name)] for view in views]
+                if (cached.get("schema") == "farm.rgb-remap-cache.v2"
+                        and cached.get("identity") == identity and isinstance(rows, list)
+                        and [r["name"] for r in rows] == expected
+                        and all((output_root / r["name"]).is_file()
+                                and (output_root / r["name"]).stat().st_size == r["bytes"]
+                                and _sha256_file(output_root / r["name"]) == r["sha256"] for r in rows)):
+                    return rows
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                # Legacy, partial or damaged caches are disposable checkpoints;
+                # source data remains authoritative. Never trust an old hit.
+                pass
         rgb = cv2.imread(str(source_path), cv2.IMREAD_COLOR)
         if rgb is None:
             raise ValueError(f"OpenCV cannot read {source_path}")
@@ -1080,9 +1111,13 @@ def remap_source_images(images_root: Path, output_root: Path, work_root: Path,
             _write_encoded_image(output_root / output_name, virtual, extension,
                                  png_compression, jpeg_quality)
             black, border_black = _image_black_stats(virtual)
+            target = output_root / output_name
             rows.append({"name": output_name, "black_ratio": black,
-                         "border_black_ratio": border_black})
-        _json_dump(checkpoint, rows)
+                         "border_black_ratio": border_black,
+                         "bytes": target.stat().st_size, "sha256": _sha256_file(target)})
+        if _sha256_file(source_path) != identity["source_sha256"]:
+            raise ValueError(f"source image changed during remapping: {source_path}")
+        _json_dump(checkpoint, dict(schema="farm.rgb-remap-cache.v2", identity=identity, rows=rows))
         return rows
 
     results: Dict[int, List[Dict[str, object]]] = {}

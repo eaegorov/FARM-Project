@@ -12,6 +12,22 @@ from farm_runtime.quality_baseline import describe_file
 from test_label_refinement import bank, profile_args
 
 
+def test_grouped_query_decode_is_explicit_HF_only_and_fingerprinted(tmp_path):
+    args = profile_args(tmp_path)
+    baseline = compile_plan(args)
+    args.grouped_query_decode = True
+    enabled = compile_plan(args)
+    assert len(baseline['pipeline']['stages']) == len(enabled['pipeline']['stages'])
+    for before, after in zip(baseline['pipeline']['stages'], enabled['pipeline']['stages']):
+        assert before['command'] == after['command']
+        assert after['env']['FARM_HF_GROUPED_QUERY_DECODE'] == '1'
+        assert any(p.endswith('/grouped_query_attention.py') for p in after['fingerprint_inputs'])
+    assert enabled['quality_profile']['vlm']['grouped_query_decode'] is True
+    args.vlm_backend = 'vllm'
+    with pytest.raises(ValueError, match='HF backend'):
+        compile_plan(args)
+
+
 def test_preserved_float32_evidence_is_used_without_importing_rerender_noise():
     current = bank({1: [3, 4], 2: [7]})
     native = deepcopy(current)
@@ -180,3 +196,187 @@ def test_extended_candidate_pool_only_changes_confirmation_finish(tmp_path):
     args.surface_candidate_pool = "unknown"
     with pytest.raises(ValueError, match="unknown surface candidate"):
         compile_plan(args)
+
+
+def test_prefetch_requires_explicit_settings_and_only_extends_native_stage(tmp_path):
+    args = profile_args(tmp_path)
+    args.prefetch_confirmation = True
+    with pytest.raises(ValueError, match='explicit confirmation settings'):
+        compile_plan(args)
+    args.confirmation_settings = tmp_path / 'scene.json'
+    enabled = compile_plan(args)
+    args.prefetch_confirmation = False
+    disabled = compile_plan(args)
+    for before, after in zip(disabled['pipeline']['stages'],
+                             enabled['pipeline']['stages'], strict=True):
+        if before['id'] == 'native':
+            assert '--prefetch-confirmation-settings' in after['command']
+            assert str(args.confirmation_settings) in after['inputs']
+            assert str(args.confirmation_settings) in after['fingerprint_inputs']
+        else:
+            assert before == after
+    assert enabled['quality_profile']['surface_confirmation']['cpu_prefetch'] is True
+
+
+def test_native_prefetch_refuses_a_one_shot_process_before_work(tmp_path, monkeypatch):
+    from farm_runtime.quality.scene_profile import native
+    monkeypatch.delenv('FARM_PROCESS_MODEL_CACHE', raising=False)
+    with pytest.raises(ValueError, match='persistent process'):
+        native(SimpleNamespace(prefetch_confirmation_settings=tmp_path / 'scene.json'))
+
+
+def test_source_conflicts_only_schedule_unowned_positive_evidence():
+    item = SimpleNamespace(
+        indices=np.array([2, 4, 5, 7, 11, 19, 23, 29]),
+        positive_weight=np.array([.9, .9, .2, 0, .4, .005, .9, .2]),
+        negative_weight=np.array([.1, 0, .8, 1, .6, .9, .1, .8]),
+        visible_weight=np.array([1., 1, 1, 1, 1, 1, 20, 1]),
+        positive_timestamps=np.array([1, 3, 1, 0, 2, 1, 1, 0]),
+        negative_timestamps=np.array([0, 0, 2, 2, 1, 1, 0, 2]))
+    for array in vars(item).values():
+        array.setflags(write=False)
+    before = {k: v.copy() for k, v in vars(item).items()}
+    config = dict(refinement=dict(minimum_global_purity=.72, minimum_visible_share=.1),
+                  build=dict(minimum_positive_weight=.012))
+    np.testing.assert_array_equal(views.candidate_rows(item, np.array([11]), config), [2])
+    np.testing.assert_array_equal(views.candidate_rows(
+        item, np.array([11]), config, evidence_pool='source-conflicts'), [2, 5, 29])
+    for name, value in vars(item).items():
+        np.testing.assert_array_equal(value, before[name])
+
+
+def test_confirmation_compiler_preserves_resolution_refiner_and_asset_fingerprints(tmp_path):
+    args = profile_args(tmp_path)
+    args.confirmation_settings = tmp_path / 'scene.json'
+    args.detector_resolution = 1024
+    args.mask_refiner = 'sam3'
+    args.sam3_checkpoint = tmp_path / 'sam3'
+    plan = compile_plan(args)
+    stage = next(s for s in plan['pipeline']['stages'] if s['id'] == 'confirmation_segment')
+    command = stage['command']
+    assert command[command.index('--detector-resolution') + 1] == '1024'
+    assert command[command.index('--mask-refiner') + 1] == 'sam3'
+    assert command[command.index('--sam3-checkpoint') + 1] == str(args.sam3_checkpoint)
+    for name in ('model.safetensors', 'config.json', 'processor_config.json'):
+        assert str(args.sam3_checkpoint / name) in stage['fingerprint_inputs']
+
+
+def test_segment_forwards_quality_contract_without_changing_view_budget(tmp_path, monkeypatch):
+    from farm_runtime.quality import discovery
+    (tmp_path / 'registration_status.json').write_text(json.dumps(dict(status='success')))
+    (tmp_path / 'segmentation_plan.json').write_text(json.dumps(dict(sources=['a', 'b'])))
+    calls = []
+
+    def infer(argv):
+        calls.append(argv)
+        dest = tmp_path / 'segmentation'
+        dest.mkdir()
+        (dest / 'manifest.json').write_text('{}')
+
+    monkeypatch.setattr(discovery, 'main', infer)
+    views.segment(SimpleNamespace(output=tmp_path, model_root=tmp_path, checkpoint=tmp_path / 'yolo.pt',
+        vocabulary=tmp_path / 'vocab.txt', confidence=.25, world_up=[0, -1, 0],
+        detector_resolution=1024, mask_refiner='sam3', sam3_checkpoint=tmp_path / 'sam3'))
+    command = calls[0]
+    assert command[command.index('--views') + 1] == '2'
+    assert command[command.index('--detector-resolution') + 1] == '1024'
+    assert command[command.index('--mask-refiner') + 1] == 'sam3'
+
+
+def test_source_conflicts_pool_changes_only_measurement_candidate_selection(tmp_path):
+    args = profile_args(tmp_path)
+    args.surface_evidence_pool = 'source-conflicts'
+    with pytest.raises(ValueError, match='requires surface confirmation'):
+        compile_plan(args)
+    args.confirmation_settings = tmp_path / 'scene.json'
+    changed = compile_plan(args)
+    args.surface_evidence_pool = 'weak'
+    reference = compile_plan(args)
+    for a, b in zip(reference['pipeline']['stages'], changed['pipeline']['stages'], strict=True):
+        if a['id'] == 'confirmation_measure':
+            assert b['command'] == a['command'] + ['--evidence-pool', 'source-conflicts']
+        else:
+            assert a == b
+
+
+def test_source_reobservation_requires_angular_independence_in_any_metric_scale():
+    points = np.array([[0., 0, 2], [.1, 0, 2]])
+    previous = np.array([[0., 0, 0]])
+    assert not views.independent_source_view(points, [0, 0, 0], previous)
+    assert not views.independent_source_view(points, [.01, 0, 0], previous)
+    assert views.independent_source_view(points, [.4, 0, 0], previous)
+    assert views.independent_source_view(points * 100, np.array([.4, 0, 0]) * 100, previous * 100)
+    assert not views.independent_source_view(points, [.4, 0, 0], np.empty((0, 3)))
+    with pytest.raises(ValueError, match='finite source core'):
+        views.independent_source_view(points, [float('nan'), 0, 0], previous)
+
+
+def test_independent_reobservation_can_collect_negative_evidence_but_never_override_matching():
+    # A validated source mask can reject the weak hypothesis. Retaining that
+    # negative witness needs independent parallax and unchanged source guards.
+    preserved = [dict(source_foreground_contradicted=False)]
+    assert views.confirmation_decision(3, 'matched_static_surface', preserved, 0, 0.) == (
+        None, 'insufficient_weak_surface_confirmation')
+    assert views.confirmation_decision(3, 'matched_static_surface', preserved, 0, 0.,
+        reobservation=True, parallax=False) == (None, 'insufficient_source_parallax')
+    assert views.confirmation_decision(3, 'matched_static_surface', preserved, 0, 0.,
+        reobservation=True, parallax=True) == (3, 'matched_independent_source_reobservation')
+    assert views.confirmation_decision(None, 'no_match', preserved, 100, 1.,
+        reobservation=True, parallax=True) == (None, 'no_match')
+    assert views.confirmation_decision(3, 'matched_static_surface',
+        [dict(source_foreground_contradicted=True)], 100, 1., reobservation=True,
+        parallax=True) == (None, 'contradicts_existing_observation')
+
+
+def test_reobservation_mode_is_explicit_and_fingerprinted(tmp_path):
+    args = profile_args(tmp_path)
+    args.surface_reobservation = True
+    with pytest.raises(ValueError, match='requires surface confirmation'):
+        compile_plan(args)
+    args.confirmation_settings = tmp_path / 'scene.json'
+    plan = compile_plan(args)
+    for stage in plan['pipeline']['stages']:
+        if stage['id'].startswith('confirmation_'):
+            assert '--independent-reobservation' in stage['command']
+    assert plan['quality_profile']['surface_confirmation']['independent_reobservation']
+
+
+def test_source_core_mode_requires_source_reobservation_and_only_changes_finish(tmp_path):
+    args = profile_args(tmp_path)
+    args.source_core_confirmation = True
+    with pytest.raises(ValueError, match='source-core confirmation requires'):
+        compile_plan(args)
+    args.confirmation_settings = tmp_path / 'scene.json'
+    args.surface_candidate_pool = 'extended-native'
+    with pytest.raises(ValueError, match='source-core confirmation requires'):
+        compile_plan(args)
+    args.surface_reobservation = True
+    args.source_core_confirmation = False
+    before = compile_plan(args)
+    args.source_core_confirmation = True
+    after = compile_plan(args)
+    for old, new in zip(before['pipeline']['stages'], after['pipeline']['stages'], strict=True):
+        if old['id'] == 'confirmation_finish':
+            assert new['command'] == old['command'] + ['--source-core']
+        else:
+            assert old == new
+    assert after['quality_profile']['surface_confirmation']['source_core_corroboration']
+
+
+def test_gpu_descriptor_mode_is_explicit_and_registration_code_is_fingerprinted(tmp_path):
+    args = profile_args(tmp_path)
+    args.gpu_descriptor_matching = True
+    with pytest.raises(ValueError, match='requires surface confirmation'):
+        compile_plan(args)
+    args.confirmation_settings = tmp_path / 'scene.json'
+    args.gpu_descriptor_matching = False
+    before = compile_plan(args)
+    args.gpu_descriptor_matching = True
+    after = compile_plan(args)
+    for old, new in zip(before['pipeline']['stages'], after['pipeline']['stages'], strict=True):
+        assert old['command'] == new['command']
+        assert new['env']['FARM_GPU_DESCRIPTOR_MATCH'] == '1'
+        if new['id'] == 'confirmation_prepare':
+            assert any(x.endswith('/camera_alignment.py') for x in new['fingerprint_inputs'])
+            assert any(x.endswith('/input_registration.py') for x in new['fingerprint_inputs'])
+    assert after['quality_profile']['surface_confirmation']['gpu_descriptor_matching']

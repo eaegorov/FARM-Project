@@ -30,7 +30,7 @@ import cv2
 import numpy as np
 
 
-SCRIPT_VERSION = "1.2"
+SCRIPT_VERSION = "1.3"
 DEFAULT_IDENTITY_REGEX = (
     r"^(?P<sensor>.+?)_(?P<timestamp>\d+)_"
     r"(?P<family>center|yaw_left|yaw_right|pitch_up|pitch_down)\.(?:png|jpe?g)$"
@@ -357,6 +357,26 @@ def sigmoid(values: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-values))
 
 
+def vertex_float_columns(vertex: np.ndarray, names: Sequence[str]) -> np.ndarray:
+    """Copy float32 fields in one row pass when their PLY layout permits it.
+
+    In particular, 45 adjacent SH fields must not each scan the entire strided
+    vertex table. Other layouts keep the ordinary column-stack conversion.
+    The result always owns writable, C-contiguous float32 storage.
+    """
+    if vertex.ndim != 1 or vertex.dtype.fields is None or not names:
+        raise ValueError("a structured vertex vector and nonempty fields are required")
+    fields = [vertex.dtype.fields[name] for name in names]
+    dtype, offset = fields[0][:2]
+    if dtype.kind == "f" and dtype.itemsize == 4 and all(
+        field[0] == dtype and field[1] == offset + 4 * index
+        for index, field in enumerate(fields)
+    ):
+        block = vertex.getfield(np.dtype((dtype, (len(names),))), offset)
+        return np.array(block, dtype=np.float32, order="C", copy=True)
+    return np.column_stack([vertex[name] for name in names]).astype(np.float32)
+
+
 def load_gaussians(path: Path, device: Any, sh_degree: int) -> dict[str, Any]:
     try:
         import torch
@@ -372,19 +392,19 @@ def load_gaussians(path: Path, device: Any, sh_degree: int) -> dict[str, Any]:
     missing = required - names
     if missing:
         raise ValueError(f"Not a compatible 3DGS PLY; missing properties: {sorted(missing)}")
-    means = np.column_stack([vertex[name] for name in ("x", "y", "z")]).astype(np.float32)
-    scales = np.exp(np.column_stack([vertex[f"scale_{i}"] for i in range(3)])).astype(np.float32)
-    quats = np.column_stack([vertex[f"rot_{i}"] for i in range(4)]).astype(np.float32)
+    means = vertex_float_columns(vertex, ("x", "y", "z"))
+    scales = np.exp(vertex_float_columns(vertex, [f"scale_{i}" for i in range(3)]))
+    quats = vertex_float_columns(vertex, [f"rot_{i}" for i in range(4)])
     quats /= np.maximum(np.linalg.norm(quats, axis=1, keepdims=True), 1e-8)
     opacities = sigmoid(np.asarray(vertex["opacity"], dtype=np.float32))
-    dc = np.column_stack([vertex[f"f_dc_{i}"] for i in range(3)]).astype(np.float32)
+    dc = vertex_float_columns(vertex, [f"f_dc_{i}" for i in range(3)])
     if sh_degree > 0:
         basis_count = (sh_degree + 1) ** 2
         rest_names = [f"f_rest_{i}" for i in range(3 * (basis_count - 1))]
         absent = [name for name in rest_names if name not in names]
         if absent:
             raise ValueError(f"PLY lacks {len(absent)} SH coefficients required for degree {sh_degree}")
-        rest = np.column_stack([vertex[name] for name in rest_names]).astype(np.float32)
+        rest = vertex_float_columns(vertex, rest_names)
         rest = rest.reshape(len(vertex), 3, basis_count - 1).transpose(0, 2, 1)
         colors = np.concatenate([dc[:, None, :], rest], axis=1)
     else:

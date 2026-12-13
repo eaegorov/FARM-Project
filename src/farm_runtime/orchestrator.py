@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .config import Finalizer, Plan, PlanError, Stage, canonical_json, plan_to_public_dict, render_template, resolve_plan_path
 from .process import atomic_write_json, run_monitored_process, utc_now
@@ -422,7 +422,8 @@ def _hash_file(path: Path, digest: "hashlib._Hash") -> None:
             digest.update(chunk)
 
 
-def fingerprint_path(path: Path, mode: str) -> Mapping[str, Any]:
+def fingerprint_path(path: Path, mode: str, *,
+                     file_hasher: Callable[[Path], str] | None = None) -> Mapping[str, Any]:
     """Fingerprint a declared dependency without following directory symlinks."""
 
     if not path.exists() and not path.is_symlink():
@@ -433,9 +434,12 @@ def fingerprint_path(path: Path, mode: str) -> Mapping[str, Any]:
         stat = path.stat()
         value: dict[str, Any] = {"path": str(path), "kind": "file", "size": stat.st_size}
         if mode == "content":
-            digest = hashlib.sha256()
-            _hash_file(path, digest)
-            value["sha256"] = digest.hexdigest()
+            if file_hasher is None:
+                digest = hashlib.sha256()
+                _hash_file(path, digest)
+                value["sha256"] = digest.hexdigest()
+            else:
+                value["sha256"] = file_hasher(path)
         else:
             value["mtime_ns"] = stat.st_mtime_ns
         return value
@@ -668,8 +672,16 @@ class RunOrchestrator:
         resolved: ResolvedStage,
         dependency_fingerprints: Mapping[str, str],
     ) -> tuple[str, list[Mapping[str, Any]]]:
+        file_hasher = None
+        cache_dir = resolved.env.get('FARM_RUN_FINGERPRINT_CACHE')
+        if cache_dir:
+            from .file_fingerprints import file_sha256
+
+            def file_hasher(path):
+                return file_sha256(path.resolve(), cache_dir=cache_dir)
         input_fingerprints = [
-            fingerprint_path(path, resolved.stage.fingerprint_mode) for path in resolved.fingerprint_inputs
+            fingerprint_path(path, resolved.stage.fingerprint_mode, file_hasher=file_hasher)
+            for path in resolved.fingerprint_inputs
         ]
         value = {
             "schema": "farm.stage-fingerprint.v1",

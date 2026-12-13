@@ -10,11 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.ndimage import (
-    binary_dilation,
-    binary_erosion,
-    maximum_filter,
-    minimum_filter,
+from farm_runtime.binary_morphology import (
+    binary_dilation4 as binary_dilation,
+    binary_erosion4 as binary_erosion,
+    minmax_valid_depth3,
 )
 from scipy.spatial import cKDTree
 
@@ -72,8 +71,7 @@ def equivalent_masks(masks, scores, threshold=0.90, *, priorities=None):
 
 def stable_depth(depth, policy=GeometryPolicy()):
     valid = np.isfinite(depth) & (depth > 0)
-    low = minimum_filter(np.where(valid, depth, np.inf), size=3)
-    high = maximum_filter(np.where(valid, depth, -np.inf), size=3)
+    low, high = minmax_valid_depth3(depth, valid)
     tolerance = np.maximum(policy.depth_absolute_m, policy.depth_relative * depth)
     return valid & (high - low <= tolerance)
 
@@ -99,7 +97,8 @@ def surface_points(
     if count > policy.max_points:
         chosen = np.linspace(0, count - 1, policy.max_points).round().astype(int)
         yy, xx = yy[chosen], xx[chosen]
-    rays = np.column_stack((xx, yy, np.ones(len(xx)))) @ np.linalg.inv(K).T
+    # COLMAP/gsplat coordinates have pixel centres at (x + .5, y + .5).
+    rays = np.column_stack((xx + 0.5, yy + 0.5, np.ones(len(xx)))) @ np.linalg.inv(K).T
     camera = rays * depth[yy, xx, None]
     world = camera @ pose[:3, :3].T + pose[:3, 3]
     pixel_footprint = (
@@ -132,7 +131,7 @@ def project_evidence(
     positive = camera[:, 2] > 1e-6
     projected = camera @ np.asarray(K).T
     uv = np.zeros((len(points), 2), dtype=int)
-    uv[positive] = np.rint(
+    uv[positive] = np.floor(
         projected[positive, :2] / projected[positive, 2, None]
     ).astype(int)
     h, w = depth.shape

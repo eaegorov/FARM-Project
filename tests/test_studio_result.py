@@ -133,6 +133,19 @@ def test_source_reordering_cannot_reuse_old_bank(tmp_path):
         studio_result.export(catalog, tmp_path / "bundle")
 
 
+def test_export_forces_full_source_hash_with_a_run_cache(monkeypatch, tmp_path):
+    catalog, _ = make_catalog(tmp_path)
+    calls = []
+    original = studio_result.describe_file
+    def describe(path, **kwargs):
+        calls.append((Path(path).name, kwargs.get('force_full', False)))
+        return original(path, **kwargs)
+    monkeypatch.setattr(studio_result, 'describe_file', describe)
+    monkeypatch.setenv('FARM_RUN_FINGERPRINT_CACHE', str(tmp_path/'cache'))
+    studio_result.export(catalog, tmp_path/'bundle')
+    assert ('source.ply', True) in calls
+
+
 @pytest.mark.parametrize("target", ["source_ply", "native_mask_bank"])
 @pytest.mark.parametrize("bad_size", [1, True, 1.0, -1])
 def test_invalid_bound_byte_count_is_rejected(tmp_path, target, bad_size):

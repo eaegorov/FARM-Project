@@ -13,7 +13,7 @@ from PIL import Image
 
 from farm_runtime.angular_discovery import upright_quarter_turns, rotate_image
 from farm_runtime.quality_baseline import describe_file, write_json
-from farm_runtime.semantic_refinement import LocalObjectReviewer
+from farm_runtime.semantic_refinement import LocalObjectReviewer, retry_invalid_answer
 
 PROMPT = """Inspect these photographs of one real scene. For each image, list the categories of physical objects actually visible. Use concise singular English noun phrases, including small objects when recognizable. Use a broad physical category when exact function cannot be identified. Do not invent objects typical of this environment but absent from the image. A partially occluded or image-border object still counts if it is recognizable.
 Separate movable or installed object instances (equipment, enclosures, furniture, signs, containers, tools and fixtures) from large structural surfaces, and from transient people/animals. Count a whole sign as an object, not each symbol printed on it. Do not list brand names, colors alone, abstractions, or multiple synonyms for the same category. Do not split ordinary integral parts into standalone objects.
@@ -69,8 +69,9 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--views", type=int, default=12)
     parser.add_argument("--world-up", type=float, nargs=3, required=True)
+    parser.add_argument('--vlm-batch-size', type=int, default=1)
     args = parser.parse_args(argv)
-    if args.output.exists() or not 2 <= args.views <= 24:
+    if args.output.exists() or not 2 <= args.views <= 24 or not 1 <= args.vlm_batch_size <= 8:
         raise ValueError("new output and 2..24 context views required")
     plan = json.loads(args.plan.read_text())
     if plan.get("test_opened") is not False:
@@ -112,28 +113,23 @@ def main(argv=None):
     model = LocalObjectReviewer(args.model)
     load_seconds = time.monotonic() - started
     results = []
-    for offset in range(0, len(rows), 2):
-        chunk = rows[offset : offset + 2]
-        images = [Image.open(r["image"]["path"]).convert("RGB") for r in chunk]
-        response = model.ask(
-            PROMPT,
-            images,
-            [r["image_id"] for r in chunk],
-            validate_vocabulary,
-            max_new_tokens=700,
-        )
-        results.append(dict(inputs=chunk, **response))
-        write_json(args.output / f"batch_{offset//2:02d}.json", results[-1])
-        print(
-            json.dumps(
-                dict(
-                    batch=offset // 2,
-                    parsed=response["parsed"],
-                    seconds=response["seconds"],
-                )
-            ),
-            flush=True,
-        )
+    chunks = [rows[offset:offset + 2] for offset in range(0, len(rows), 2)]
+    for offset in range(0, len(chunks), args.vlm_batch_size):
+        group = chunks[offset:offset + args.vlm_batch_size]
+        requests = [dict(prompt=PROMPT,
+            images=[Image.open(r['image']['path']).convert('RGB') for r in chunk],
+            image_ids=[r['image_id'] for r in chunk]) for chunk in group]
+        responses = ([model.ask(PROMPT, requests[0]['images'], requests[0]['image_ids'],
+                                validate_vocabulary, max_new_tokens=700)]
+                     if args.vlm_batch_size == 1 else
+                     model.ask_many(requests, validate_vocabulary, max_new_tokens=700))
+        for index, (chunk, response) in enumerate(zip(group, responses, strict=True), offset):
+            response = retry_invalid_answer(model, requests[index - offset], response,
+                                             validate_vocabulary, max_new_tokens=700)
+            results.append(dict(inputs=chunk, **response))
+            write_json(args.output / f'batch_{index:02d}.json', results[-1])
+            print(json.dumps(dict(batch=index, parsed=response['parsed'],
+                                  seconds=response['seconds'])), flush=True)
     counts = {field: Counter() for field in ("objects", "structures", "transient")}
     for result in results:
         if result["parsed"]:
@@ -155,10 +151,16 @@ def main(argv=None):
             model_config=describe_file(args.model / "config.json"),
             prompt=describe_file(args.output / "prompt.txt"),
             load_seconds=load_seconds,
+            model_reused=bool(getattr(model, 'cache_hit', False)),
+            vlm_backend=getattr(model, 'backend', 'hf'),
+            vlm_runtime_options=getattr(model, 'runtime_options', {}),
             total_seconds=time.monotonic() - started,
             peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
             world_up=args.world_up,
             failed_batches=sum(r["parsed"] is None for r in results),
+            initially_failed_batches=sum('schema_retry' in r for r in results),
+            recovered_batches=sum(r.get('schema_retry', {}).get('recovered', False) for r in results),
+            vlm_batch_size=args.vlm_batch_size,
             known_object_labels_in_prompt=False,
             reserved_test_opened=False,
             release_eligible=False,

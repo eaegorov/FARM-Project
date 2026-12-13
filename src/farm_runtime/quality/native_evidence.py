@@ -10,7 +10,7 @@ from collections import defaultdict
 import argparse, json, time
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_dilation, binary_erosion
+from farm_runtime.binary_morphology import binary_dilation4 as binary_dilation, binary_erosion4 as binary_erosion
 from scipy.sparse import csr_matrix, save_npz
 from farm_runtime.proposal_geometry import GeometryPolicy, stable_depth
 from farm_runtime.quality.surface_evidence import SurfaceInputs
@@ -29,15 +29,42 @@ def matrix(rows, ncols):
     )
 
 
+def contributor_sets(gradient, allowed, minimum_weight, agreement, *, include_visible=True):
+    """Select all observation columns together, preserving sorted source IDs.
+
+    Transpose once for contiguous per-column predicates. One nonzero transfer
+    replaces repeated strided scans/synchronizations. No GPU view survives the
+    call to keep the previous full gradient alive into the next frame.
+    """
+    import torch
+    if (gradient.ndim != 2 or gradient.shape[1] % 2 != 1
+            or allowed.shape != gradient.shape[:1] or allowed.dtype != torch.bool):
+        raise ValueError('aligned contributor pairs, visible channel and boolean source eligibility required')
+    total = gradient[:, -1].contiguous()
+    observable = allowed & (total >= minimum_weight)
+    visible = torch.where(observable)[0].cpu().numpy().astype(np.int32) if include_visible else None
+    mass = gradient[:, :-1].T.contiguous()
+    selected = (observable[None, :] & (mass >= minimum_weight)
+                & (mass >= agreement * total[None, :]))
+    pairs = torch.nonzero(selected).cpu().numpy()  # lexicographic: column, source row
+    counts = np.bincount(pairs[:, 0], minlength=mass.shape[0])
+    offsets = np.r_[0, np.cumsum(counts)]
+    columns = [pairs[offsets[i]:offsets[i + 1], 1].astype(np.int32)
+               for i in range(mass.shape[0])]
+    return visible, columns
+
+
 def main(argv=None):
     import torch
 
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("geometry", "ply", "config", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument('--exclude-capture-ids', nargs='*', default=[])
     parser.add_argument("--world-up", type=float, nargs=3, required=True)
     args = parser.parse_args(argv)
     started = time.monotonic()
+    torch.cuda.reset_peak_memory_stats()
     out = args.output
     if out.exists():
         raise ValueError("new output directory required")
@@ -46,8 +73,8 @@ def main(argv=None):
     nodes = inputs.geometry["nodes"]
     config, _ = lift.load_config(args.config)
     run, _, manifest = prepare_geometry(
-        args.geometry, config, out / "input", args.world_up
-    )
+        args.geometry, config, out / "input", args.world_up,
+        exclude_capture_ids=args.exclude_capture_ids)
     if describe_file(args.ply)["sha256"] != manifest["source_ply"]["sha256"]:
         raise ValueError("Gaussian source differs from registered preparation")
     gs = lift.load_gaussians(open_graphdeco_ply(args.ply), run.meters_per_scene_unit)
@@ -121,29 +148,24 @@ def main(argv=None):
             weights *= normalizer
             torch.cuda.synchronize()
             t = time.monotonic()
+            extra = {}
+            if config['render'].get('contributor_backend', 'autograd') != 'autograd':
+                extra['backend'] = config['render']['contributor_backend']
             gradient, alpha, err = lift.contributor_vjp(
-                gs, run, frame, weights, config["render"]["invariant_tolerance"]
-            )
+                gs, run, frame, weights, config["render"]["invariant_tolerance"], **extra)
             torch.cuda.synchronize()
             gpu_seconds += time.monotonic() - t
             error = max(error, err)
-            total = gradient[:, -1]
-            observable = allowed_gpu & (
-                total >= config["build"]["minimum_positive_weight"]
-            )
+            batch_visible, selected_columns = contributor_sets(gradient, allowed_gpu,
+                config["build"]["minimum_positive_weight"], policy.min_mask_agreement,
+                include_visible=visible_ids is None)
             if visible_ids is None:
-                visible_ids = torch.where(observable)[0].cpu().numpy().astype(np.int32)
+                visible_ids = batch_visible
             for j, i in enumerate(batch):
-                for array, col in [(core, 2 * j), (masks, 2 * j + 1)]:
-                    mass = gradient[:, col]
-                    selected = (
-                        observable
-                        & (mass >= config["build"]["minimum_positive_weight"])
-                        & (mass >= policy.min_mask_agreement * total)
-                    )
-                    array[i] = torch.where(selected)[0].cpu().numpy().astype(np.int32)
-            del gradient, alpha, weights, total, observable
-            torch.cuda.empty_cache()
+                core[i], masks[i] = selected_columns[2 * j:2 * j + 2]
+            del gradient, alpha, weights
+            if not config['render'].get('retain_allocator', False):
+                torch.cuda.empty_cache()
         vis.append(visible_ids)
         audits.append(
             dict(
@@ -200,6 +222,8 @@ def main(argv=None):
             alignment=alignment,
             frames=audits,
             seconds=time.monotonic() - started,
+            peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
+            peak_reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
             labels_or_annotations_used=False,
             catalog_or_groups_changed=False,
         ),

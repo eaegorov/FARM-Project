@@ -105,8 +105,8 @@ def eligible_additions(indices, support, weak, owned, *, candidate_pool="weak"):
     return supported
 
 
-def connected_additions(points, radii, original, minimum_core_neighbors):
-    """All old components survive. New components need an existing anchor."""
+def connected_additions(points, radii, original, minimum_core_neighbors, *, certified=None):
+    """Source growth needs old anchors; certified native layers retain their proof."""
     original = np.asarray(original, bool)
     if original.shape != (len(points),) or minimum_core_neighbors < 1:
         raise ValueError(
@@ -114,6 +114,17 @@ def connected_additions(points, radii, original, minimum_core_neighbors):
         )
     if not len(points):
         return original.copy()
+    if certified is not None:
+        certified = np.asarray(certified, bool)
+        if certified.shape != original.shape:
+            raise ValueError("aligned certified native-layer flags required")
+        # Native layers already passed the frozen envelope and multiview peel
+        # gates. They must not become extra anchors for ordinary source growth.
+        selected = ~certified | original
+        result = original | certified
+        result[selected] |= connected_additions(
+            points[selected], radii[selected], original[selected], minimum_core_neighbors)
+        return result
     labels, _ = surface_components(
         points, np.full(len(points), "current"), radii, neighbors=16
     )
@@ -190,16 +201,18 @@ def preserve_current_evidence(native, current):
 
 def confirm(
     original_path, extended_path, candidates_path, output, *, current_bank=None,
-    candidate_pool="weak",
+    candidate_pool="weak", source_core=False,
 ):
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
 
     if candidate_pool not in CANDIDATE_POOLS:
         raise ValueError("unknown surface candidate pool")
+    if type(source_core) is not bool or (source_core and candidate_pool != "extended-native"):
+        raise ValueError("source-core corroboration requires the extended-native pool")
     if output.exists():
         raise ValueError("confirmation output must be new")
     started = time.monotonic()
-    od, _, original, oreport, a = _native(original_path)
+    od, original_run, original, oreport, a = _native(original_path)
     original_bank = oreport["bank"]
     if current_bank is not None:
         a = preserve_current_evidence(a, load_bank(current_bank))
@@ -212,6 +225,9 @@ def confirm(
         original_bank = describe_file(current_bank)
     nd, run, current, nreport, b = _native(extended_path)
     verify_extension(original, current)
+    if source_core:
+        from farm_runtime.quality.source_core_confirmation import verify_source_reobservation
+        verify_source_reobservation(od, original, current)
     if od["config"]["sha256"] != nd["config"]["sha256"]:
         raise ValueError("native configuration changed")
     config = json.loads(checked_file(od["config"]).read_text())
@@ -244,6 +260,7 @@ def confirm(
         for i, g in enumerate(b["object_ids"])
     }
     cache, rows, audits = {}, [], {}
+    native_layers, native_layer_proof = None, None
     fields = ("indices", "confidence", "timestamp_support")
     values, ptr = {k: [] for k in fields}, [0]
 
@@ -310,13 +327,30 @@ def confirm(
                     additional.append(ev)
             counts = aggregate_timestamps(observations, len(extra))
             fresh = aggregate_timestamps(additional, len(extra))
-            keep[~prior] = counts["corroborated"] & (fresh["positive"] >= 1)
-            row["depth_confirmed"] = int((keep & ~prior).sum())
+            point_keep = counts["corroborated"] & (fresh["positive"] >= 1)
+            layer_keep = np.zeros(len(extra), bool)
+            if candidate_pool == "extended-native":
+                from farm_runtime.quality.native_layer_confirmation import (
+                    accept_native_layers, load_native_layers,
+                )
+                if native_layers is None:
+                    native_layers, native_layer_proof = load_native_layers(
+                        (od, original_run, original, oreport, a),
+                        (nd, run, current, nreport, b), config,
+                    )
+                layer_keep = ~point_keep & accept_native_layers(
+                    extra, native_layers.get(gid, np.empty(0, np.int64)), counts)
+            keep[~prior] = point_keep | layer_keep
+            row["depth_confirmed"] = int(point_keep.sum())
+            row["native_layer_confirmed"] = int(layer_keep.sum())
             audits[f"{gid}_indices"] = indices[~prior]
             for key in ("positive", "negative", "conflicted"):
                 audits[f"{gid}_{key}"] = counts[key]
             audits[f"{gid}_new_positive"] = fresh["positive"]
-            if row["depth_confirmed"] and prior.sum() >= 8:
+            audits[f"{gid}_native_layer"] = layer_keep
+            if (point_keep | layer_keep).any() and prior.sum() >= 8:
+                certified = np.zeros(len(staged["indices"]), bool)
+                certified[~prior] = layer_keep
                 selected = np.flatnonzero(keep)
                 radii = (
                     np.exp(
@@ -340,8 +374,9 @@ def confirm(
                     radii,
                     prior[keep],
                     int(policy["minimum_core_neighbors"]),
+                    certified=certified[keep],
                 )
-                row["connected"] = int((keep & ~prior).sum())
+                row["connected"] = int((keep & ~prior & ~certified).sum())
                 rotation = objects[gid]["geometry"]["rotation_world_from_box"]
                 opacity = 1.0 / (
                     1.0
@@ -364,6 +399,7 @@ def confirm(
             else:
                 keep = prior.copy()
             audits[f"{gid}_accepted"] = keep[~prior]
+            row["native_layer_added"] = int((keep[~prior] & layer_keep).sum())
         row["added"] = int((keep & ~prior).sum())
         for key in fields:
             values[key].append(staged[key][keep])
@@ -385,6 +421,40 @@ def confirm(
     output.mkdir(parents=True)
     np.savez_compressed(output / "object_masks.npz", **bank)
     np.savez_compressed(output / "surface_support.npz", **audits)
+    if native_layer_proof is not None:
+        native_layer_proof["source_implementation"] = describe_file(
+            Path(__file__).with_name("native_layer_confirmation.py"))
+        write_json(output / "native_layer_evidence.json", native_layer_proof)
+    bank_path = output / "object_masks.npz"
+    source_core_evidence = None
+    if source_core:
+        from farm_runtime.quality import source_core_confirmation
+
+        original_context = od, original_run, original, oreport, a
+        extended_context = nd, run, current, nreport, b
+        bank, source_core_rows = source_core_confirmation.extend_source_cores(
+            original_context, extended_context, bank, audits, config, ply)
+        additional = {r["object_id"]: r["added"] for r in source_core_rows}
+        for row in rows:
+            row["source_core_added"] = additional.get(row["object_id"], 0)
+            row["added"] += row["source_core_added"]
+        if any(additional.values()):
+            bank_path = output / "source_core_object_masks.npz"
+            np.savez_compressed(bank_path, **bank)
+        write_json(output / "source_core_evidence.json", dict(
+            schema="farm.source-core-corroboration.v1",
+            source_implementation=describe_file(Path(source_core_confirmation.__file__)),
+            source_original_native=describe_file(original_path),
+            source_extended_native=describe_file(extended_path),
+            source_original_evidence=oreport["evidence"],
+            source_extended_evidence=nreport["evidence"],
+            source_point_bank=describe_file(output / "object_masks.npz"),
+            source_point_support=describe_file(output / "surface_support.npz"),
+            mask_bank=describe_file(bank_path), objects=source_core_rows,
+            source="source_render", original_source_N_preserved=True,
+            virtual_evidence_is_veto_only=True, candidate_cut_used_for_selection=False,
+            closed_test_opened=False, release_eligible=False))
+        source_core_evidence = describe_file(output / "source_core_evidence.json")
     write_json(
         output / "manifest.json",
         dict(
@@ -395,8 +465,11 @@ def confirm(
             source_extended_native=describe_file(extended_path),
             source_candidates=describe_file(candidates_path),
             source_ply=current["source_ply"],
-            mask_bank=describe_file(output / "object_masks.npz"),
+            mask_bank=describe_file(bank_path),
+            **(dict(source_core_evidence=source_core_evidence) if source_core else {}),
             surface_support=describe_file(output / "surface_support.npz"),
+            **(dict(native_layer_evidence=describe_file(output / "native_layer_evidence.json"))
+               if native_layer_proof is not None else {}),
             objects=rows,
             policy=dict(
                 candidate_pool=candidate_pool,
@@ -404,9 +477,17 @@ def confirm(
                 minimum_positive_physical_times=2,
                 minimum_new_positive_times=1,
                 no_negative_or_conflicting_times=True,
+                **(dict(native_layer_positive_origin="bounded_virtual_peeling",
+                        native_layer_source_N_must_be_zero=True,
+                        native_layer_point_negatives_remain_binding=True)
+                   if native_layer_proof is not None else {}),
                 component_policy=config["refinement"],
                 new_tail_sensitive_expansion_deferred=True,
                 identity_and_labels_changed=False,
+                **(dict(source_core_corroboration=True,
+                        source_core_positive_origin="source_render",
+                        source_core_N_policy="unchanged source margin and purity",
+                        virtual_evidence_is_veto_only=True) if source_core else {}),
             ),
             seconds=time.monotonic() - started,
             physical_size_validated=False,
@@ -423,6 +504,7 @@ def main(argv=None):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--current-bank", type=Path)
     parser.add_argument("--candidate-pool", choices=CANDIDATE_POOLS, default="weak")
+    parser.add_argument("--source-core", action="store_true")
     args = parser.parse_args(argv)
     confirm(
         args.original_native,
@@ -431,6 +513,7 @@ def main(argv=None):
         args.output,
         current_bank=args.current_bank,
         candidate_pool=args.candidate_pool,
+        source_core=args.source_core,
     )
 
 

@@ -946,6 +946,7 @@ def test_native_consensus_rebinds_native_and_appearance_to_same_geometry(tmp_pat
     assert len(stages)==len(baseline['pipeline']['stages'])+2
     assert stages['native']['needs']==['native_association']
     assert stages['native_association']['needs']==['native_evidence']
+    assert '--prepared-input' not in stages['native']['command']
     for name in ('native','appearance'):
         cmd=stages[name]['command']
         assert cmd[cmd.index('--geometry')+1]=='${run_dir}/quality/native_association/manifest.json'
@@ -966,6 +967,11 @@ def test_final_identity_stage_preserves_upstream_groups_and_precedes_final_boxes
     plan = compile_plan(args)
     stages = {s['id']: s for s in plan['pipeline']['stages']}
     assert 'native_association' not in stages
+    prepared = '${run_dir}/quality/native_evidence/input/manifest.json'
+    command = stages['native']['command']
+    assert command[command.index('--prepared-input') + 1] == prepared
+    assert prepared in stages['native']['fingerprint_inputs']
+    assert prepared in stages['native_evidence']['outputs']
     for name in ('native', 'appearance'):
         command = stages[name]['command']
         assert command[command.index('--geometry')+1] == '${run_dir}/quality/geometry/manifest.json'

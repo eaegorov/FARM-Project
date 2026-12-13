@@ -23,6 +23,73 @@ FIELDS = ("indices", "radius_m", "positive_weight", "negative_weight",
           "visible_weight", "positive_timestamps", "negative_timestamps")
 
 
+def conflict_residual_review(evidence, owner, config, relations):
+    """Find competition remnants, never infer an integral physical relation.
+
+    The contract requires strictly less than 20% retained, strictly more than
+    80% of lost claims assigned to one other owner, and directed containment
+    measured at two independent captures. Unknown rows do not count as a
+    winning owner. All decisions use the same unmodified ownership snapshot.
+    """
+    owner = np.asarray(owner)
+    if owner.ndim != 1 or owner.dtype.kind not in "iu":
+        raise ValueError("original-row integer ownership required")
+    nested = {}
+    for relation in relations:
+        if (relation.get("status") != "multiview_containment"
+                or relation.get("relation") != "observed_mask_containment"):
+            continue
+        timestamps = sorted({str(r["timestamp"]) for r in relation["evidence"]})
+        if len(timestamps) >= 2:
+            nested[relation["inner_group"], relation["outer_group"]] = timestamps
+    claims, _ = lift.build_sparse_claims(evidence, config)
+    ids, counts = np.unique(owner, return_counts=True)
+    retained_counts = dict(zip(ids.tolist(), counts.tolist()))
+    requests = []
+    for claim in claims:
+        oid, indices = claim["object_id"], claim["indices"]
+        if not len(indices):
+            continue
+        current = owner[indices]
+        retained_claims = int(np.count_nonzero(current == oid))
+        retained = retained_counts.get(oid, 0)
+        lost = len(indices) - retained_claims
+        if retained * 5 >= len(indices) or not lost:
+            continue
+        winners, counts = np.unique(current[(current >= 0) & (current != oid)], return_counts=True)
+        if not len(winners):
+            continue
+        slot = int(np.argmax(counts))
+        winner, assigned = int(winners[slot]), int(counts[slot])
+        timestamps = nested.get((oid, winner))
+        if assigned * 5 <= 4 * lost or timestamps is None:
+            continue
+        requests.append(dict(object_id=int(oid), competing_owner_id=winner,
+            claims_before_conflicts=len(indices), retained_claims=retained_claims,
+            retained_gaussians=retained,
+            lost_claims=lost, claims_assigned_to_competing_owner=assigned,
+            containment_timestamps=timestamps, action="defer_residual_for_scope_review",
+            physical_relation="unresolved", ownership_transferred=False))
+    # A deferred competitor is not an authoritative destination for another
+    # residual. Do not silently compose a hierarchy from containment alone.
+    deferred = {r["object_id"] for r in requests}
+    return [r for r in requests if r["competing_owner_id"] not in deferred]
+
+
+def defer_conflict_residuals(evidence, owner, confidence, support, config, relations):
+    """Remove only queued fragments from the primary bank; preserve a review CSR."""
+    from tools.farm_shaper_bridge.common import UNKNOWN_ID, build_verified_csr
+
+    requests = conflict_residual_review(evidence, owner, config, relations)
+    selected = np.isin(owner, [r["object_id"] for r in requests])
+    review_owner = np.where(selected, owner, UNKNOWN_ID)
+    review = build_verified_csr(review_owner, np.where(selected, confidence, 0),
+                                np.where(selected, support, 0))
+    owner, confidence, support = owner.copy(), confidence.copy(), support.copy()
+    owner[selected], confidence[selected], support[selected] = UNKNOWN_ID, 0, 0
+    return owner, confidence, support, review, requests
+
+
 def select_families(review, known_ids):
     """Compose directed integral relations without joining competing roots.
 

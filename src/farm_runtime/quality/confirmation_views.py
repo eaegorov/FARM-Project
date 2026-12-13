@@ -97,7 +97,7 @@ def prepare_settings(args):
             str(f["frame_id"])
             for f in read(frames_path)["frames"]
             if str(f["timestamp_ns"]) in heldout
-        }
+        } | set(manifest.get("capture_partition", {}).get("excluded_capture_ids", []))
     )
     settings = dict(
         preparation_config=payload["config"],
@@ -137,6 +137,15 @@ def settings_for(args, manifest):
         raise ValueError(
             "additional source image root differs from verified observations"
         )
+    heldout = set(map(str, manifest["split"]["heldout_timestamps"]))
+    required_exclusions = {
+        str(f["frame_id"]) for f in read(index_path)["frames"]
+        if str(f["timestamp_ns"]) in heldout
+    } | set(
+        manifest.get("capture_partition", {}).get("excluded_capture_ids", [])
+    )
+    if not required_exclusions <= set(map(str, settings.get("excluded_timestamps", []))):
+        raise ValueError("confirmation settings removed excluded physical captures")
     if not 1 <= args.view_budget <= 16:
         raise ValueError("confirmation view budget must be in 1..16")
     return settings
@@ -154,19 +163,70 @@ def sample_voxels(points, limit=2048):
     return indices
 
 
+def candidate_rows(item, all_owned, config, *, evidence_pool='weak'):
+    """Schedule observations, never turn a source contradiction into ownership."""
+    if evidence_pool not in ('weak', 'source-conflicts'):
+        raise ValueError('known confirmation evidence pool required')
+    purity = item.positive_weight / np.maximum(
+        item.positive_weight + item.negative_weight, 1e-8)
+    share = item.positive_weight / np.maximum(item.visible_weight, 1e-8)
+    mask = ((item.positive_timestamps == 1) & (item.negative_timestamps == 0)
+            & (purity >= config['refinement']['minimum_global_purity'])
+            & (share >= config['refinement']['minimum_visible_share']))
+    if evidence_pool == 'source-conflicts':
+        # A conflicting footprint may have no *strong* P timestamp precisely
+        # because N dominates it. Measured P mass can request another photo;
+        # it cannot admit that row or clear its original N history.
+        mask |= ((item.negative_timestamps >= 1)
+                 & (item.positive_weight >= config['build']['minimum_positive_weight']))
+    return np.setdiff1d(item.indices[mask], all_owned, assume_unique=True)
+
+
+def independent_source_view(core_points, center, previous_centers):
+    """At least six degrees to another source capture, without a metric fallback."""
+    points = np.asarray(core_points, float)
+    center = np.asarray(center, float)
+    previous = np.asarray(previous_centers, float).reshape(-1, 3)
+    if (points.ndim != 2 or points.shape[1] != 3 or center.shape != (3,)
+            or not len(points) or not np.isfinite(points).all()
+            or not np.isfinite(center).all() or not np.isfinite(previous).all()):
+        raise ValueError('finite source core and camera centres required')
+    target = np.median(points, axis=0)
+    ray, rays = target - center, target - previous
+    valid = (np.linalg.norm(rays, axis=1) > 0) & (np.linalg.norm(ray) > 0)
+    angles = np.arctan2(np.linalg.norm(np.cross(rays[valid], ray), axis=1),
+                        rays[valid] @ ray)
+    return bool(np.any(angles >= np.radians(6.)))
+
+
+def confirmation_decision(selected, decision, preservation, count, fraction, *,
+                          reobservation=False, parallax=False):
+    """Keep physical matching/preservation gates for both acquisition purposes."""
+    if selected is None:
+        return selected, decision
+    if any(r['source_foreground_contradicted'] for r in preservation):
+        return None, 'contradicts_existing_observation'
+    if reobservation:
+        if not parallax:
+            return None, 'insufficient_source_parallax'
+        return selected, 'matched_independent_source_reobservation'
+    if count < 20 or fraction < .1:
+        return None, 'insufficient_weak_surface_confirmation'
+    return selected, decision
+
+
 def measure(args):
-    from farm_runtime.quality.native_observations import load_prepared
+    from farm_runtime.quality.native_observations import load_evidence
     from farm_runtime.quality_baseline import describe_file
     from tools.farm_shaper_bridge import gaussian_lift as lift
-    from tools.farm_shaper_bridge.common import open_graphdeco_ply
 
     output = args.output
+    started = time.monotonic()
     if output.exists():
         raise ValueError("confirmation output must be new")
     native, run, manifest, report, bank, catalog = source(args)
     settings = settings_for(args, manifest)
     inp = checked_file(native["input"])
-    split = load_prepared(inp)[1]
     config_path = checked_file(native["config"])
     config, config_hash = lift.load_config(config_path)
     known = {
@@ -179,15 +239,35 @@ def measure(args):
         for i, g in enumerate(bank["object_ids"])
     }
     all_owned = np.sort(bank["indices"].copy())
-    output.mkdir(parents=True)
-    started = time.monotonic()
-    gs = lift.load_gaussians(
-        open_graphdeco_ply(Path(manifest["source_ply"]["path"])),
-        run.meters_per_scene_unit,
+    evidence, point_ids, points = load_evidence(
+        report.get("evidence"), run, manifest, config, source_input=native["input"],
+        for_confirmation=True,
     )
-    alignment = lift.alignment_guard(gs, run, config)
-    evidence, candidates = lift.build_candidates(run, gs, split, config)
-    _, timing = lift.accumulate_build_evidence(gs, run, split, evidence, config)
+    supplemental_coordinates = None
+    missing = np.setdiff1d(all_owned, point_ids, assume_unique=True)
+    if len(missing) and report.get('peeling_evidence'):
+        # Older native outputs kept the new owned rows only in this separately
+        # bound archive. Read their geometry, never their virtual P/N votes.
+        _, extra_ids, extra_points = load_evidence(report['peeling_evidence'],
+            run, manifest, config, source_input=native['input'],
+            expected_origin='bounded_virtual_peeling')
+        _, left, right = np.intersect1d(point_ids, extra_ids, return_indices=True)
+        if not np.array_equal(points[left], extra_points[right]):
+            raise ValueError('source and peeling coordinates disagree')
+        take = ~np.isin(extra_ids, point_ids, assume_unique=True)
+        order = np.argsort(np.r_[point_ids, extra_ids[take]])
+        point_ids = np.r_[point_ids, extra_ids[take]][order]
+        points = np.concatenate((points, extra_points[take]))[order]
+        supplemental_coordinates = report['peeling_evidence']
+
+    def coordinates(indices):
+        positions = np.searchsorted(point_ids, indices)
+        if np.any(positions >= len(point_ids)) or not np.array_equal(
+            point_ids[positions], indices
+        ):
+            raise ValueError("current ownership is outside the saved evidence domain")
+        return points[positions]
+
     rows = []
     clouds = {}
     for obj in run.objects:
@@ -196,21 +276,12 @@ def measure(args):
         core = owned.get(oid, np.empty(0, np.int64))
         if oid not in known or len(core) < 64:
             continue
-        purity = item.positive_weight / np.maximum(
-            item.positive_weight + item.negative_weight, 1e-8
-        )
-        share = item.positive_weight / np.maximum(item.visible_weight, 1e-8)
-        mask = (
-            (item.positive_timestamps == 1)
-            & (item.negative_timestamps == 0)
-            & (purity >= config["refinement"]["minimum_global_purity"])
-            & (share >= config["refinement"]["minimum_visible_share"])
-        )
-        weak = np.setdiff1d(item.indices[mask], all_owned, assume_unique=True)
+        weak = candidate_rows(item, all_owned, config,
+                              evidence_pool=getattr(args, 'evidence_pool', 'weak'))
         if len(weak) < 128 or len(weak) < 0.15 * len(core):
             continue
-        core_points = gs.means_m[core]
-        weak_points = gs.means_m[weak]
+        core_points = coordinates(core)
+        weak_points = coordinates(weak)
         cs_all = sample_voxels(core_points, None)
         ws_all = sample_voxels(weak_points, None)
         cs = cs_all[np.linspace(0, len(cs_all) - 1, min(2048, len(cs_all)), dtype=int)]
@@ -235,6 +306,7 @@ def measure(args):
             )
         )
     rows.sort(key=lambda r: (-r["scheduling_priority"], r["object_id"]))
+    output.mkdir(parents=True)
     cloud_path = output / "weak_surface.npz"
     np.savez_compressed(cloud_path, **clouds)
     result = dict(
@@ -248,20 +320,29 @@ def measure(args):
         point_clouds=describe_file(cloud_path),
         candidates=rows,
         excluded_timestamps=list(settings.get("excluded_timestamps", [])),
-        alignment=alignment,
+        alignment=native["alignment"],
         policy=dict(
             minimum_owned=64,
             minimum_weak=128,
             minimum_weak_to_owned_ratio=0.15,
             minimum_purity=config["refinement"]["minimum_global_purity"],
             minimum_visible_share=config["refinement"]["minimum_visible_share"],
-            positive_timestamps=1,
-            negative_timestamps=0,
+            positive_timestamps=('1 for weak; measured P mass for source conflicts'
+                                 if getattr(args, 'evidence_pool', 'weak') == 'source-conflicts' else 1),
+            negative_timestamps=('0 for weak; >=1 for source conflicts'
+                                 if getattr(args, 'evidence_pool', 'weak') == 'source-conflicts' else 0),
             already_owned_by_any_object_excluded=True,
             voxel_sampling_m=0.015,
+            **(dict(evidence_pool='source-conflicts',
+                    source_conflicts_schedule_observations_only=True,
+                    ownership_and_negative_veto_unchanged=True)
+               if getattr(args, 'evidence_pool', 'weak') == 'source-conflicts' else {}),
         ),
         seconds=time.monotonic() - started,
         no_new_memberships_assigned=True,
+        **(dict(supplemental_coordinates=supplemental_coordinates,
+                supplemental_virtual_measurements_used=False)
+           if supplemental_coordinates else {}),
         manual_controls_consumed=False,
         quality_score_claimed=False,
     )
@@ -281,7 +362,7 @@ def measure(args):
 
 def plan_cameras(args):
     import re
-    from farm_runtime.colmap_pose_reader import read_colmap_cameras_and_poses
+    from farm_runtime.quality.confirmation_prefetch import consume
     from farm_runtime.quality.camera_completion import camera_candidate
     from farm_runtime.quality_baseline import describe_file
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
@@ -306,9 +387,8 @@ def plan_cameras(args):
             if role in ("train", "dev")
         }
     started = time.monotonic()
-    fmt, cameras, images, files = read_colmap_cameras_and_poses(
-        Path(settings["colmap_model"])
-    )
+    (pose_data, sparse), prefetch_audit = consume(settings['colmap_model'], scale)
+    fmt, cameras, images, files = pose_data
     pattern = re.compile(config["identity_regex"])
     camera_rows = {}
     blocked = dict(
@@ -366,24 +446,8 @@ def plan_cameras(args):
         clouds = {k: archive[k].copy() for k in archive.files}
     # Sparse tracks screen implausible line-of-sight candidates before spending
     # registration/rendering budget. Actual depth visibility is still required.
-    import pycolmap
-    from scipy.spatial import cKDTree
-    from farm_runtime.full_colmap_view_planner import build_sparse_track_index
-
-    reconstruction = pycolmap.Reconstruction(settings["colmap_model"])
-    sparse = build_sparse_track_index(reconstruction, meters_per_scene_unit=scale)
-    tree = cKDTree(sparse.xyz_m)
-
     def track_counts(points):
-        distance, nearest = tree.query(points, distance_upper_bound=0.10, workers=1)
-        matched = np.unique(
-            nearest[np.isfinite(distance) & (nearest < len(sparse.xyz_m))]
-        )
-        counts = {}
-        for idx in matched:
-            for image_id in sparse.image_ids_by_point[int(idx)]:
-                counts[image_id] = counts.get(image_id, 0) + 1
-        return counts, len(matched)
+        return sparse.counts(points, distance_upper_bound=.10)
 
     candidates = []
     by_name = {}
@@ -413,6 +477,9 @@ def plan_cameras(args):
             if any(
                 np.linalg.norm(camera["center_m"] - c) < 0.15 for c in previous_centers
             ):
+                continue
+            if getattr(args, 'independent_reobservation', False) and not independent_source_view(
+                    core, camera['center_m'], previous_centers):
                 continue
             p = centre @ camera["pose"][:, :3].T + camera["pose"][:, 3]
             if p[2] <= 0.05:
@@ -546,6 +613,11 @@ def plan_cameras(args):
         sparse_track_match_distance_m=0.10,
         minimum_weak_tracks=3,
         sparse_tracks_are_visibility_proxy=True,
+        **(dict(acquisition_purpose='independent_source_reobservation',
+                minimum_source_parallax_degrees=6)
+           if getattr(args, 'independent_reobservation', False) else {}),
+        sparse_track_lookup=sparse.audit(),
+        sparse_geometry_loading=prefetch_audit,
         camera_count=len(images),
         eligible_camera_count=len(camera_rows),
         excluded=blocked,
@@ -694,7 +766,7 @@ def match(args):
     )
 
     output = args.output
-    native, _, _, _, _, _ = source(args)
+    native, original_run, original_manifest, _, _, _ = source(args)
     original_path = checked_file(native["input"])
     if read(output / "registration_status.json")["status"] == "not_needed":
         write(
@@ -783,12 +855,19 @@ def match(args):
                     weak_positive_points=count,
                     weak_positive_fraction=fraction,
                 )
-                if any(r["source_foreground_contradicted"] for r in preservation):
-                    decision = "contradicts_existing_observation"
-                    selected = None
-                elif count < 20 or fraction < 0.1:
-                    decision = "insufficient_weak_surface_confirmation"
-                    selected = None
+                reobservation = getattr(args, 'independent_reobservation', False)
+                parallax = False
+                if reobservation:
+                    original_object = next(o for o in original_run.objects if o.object_id == oid)
+                    build = set(original_manifest['split']['build_timestamps'])
+                    centers = [original_run.frame(o.image_id).T_world_cam[:3, 3]
+                               for o in original_object.observations
+                               if original_run.frame(o.image_id).physical_timestamp in build]
+                    parallax = independent_source_view(points[core], frame['T_world_cam'][:3, 3], centers)
+                    extras.update(independent_source_parallax=parallax,
+                                  weak_surface_confirmed=count >= 20 and fraction >= .1)
+                selected, decision = confirmation_decision(selected, decision, preservation,
+                    count, fraction, reobservation=reobservation, parallax=parallax)
             matches.append(
                 dict(
                     object_id=oid,
@@ -837,6 +916,10 @@ def match(args):
         models_changed=False,
         labels_used_for_identity=False,
         original_masks_or_groups_changed=False,
+        **(dict(acquisition_purpose='independent_source_reobservation',
+                negative_observations_retained=True,
+                minimum_source_parallax_degrees=6)
+           if getattr(args, 'independent_reobservation', False) else {}),
         manual_control_masks_consumed=False,
         seconds=time.monotonic() - started,
         closed_test_opened=False,
@@ -1000,6 +1083,15 @@ def segment(args):
         "--world-up",
         *map(str, args.world_up),
     ]
+    resolution = getattr(args, 'detector_resolution', 640)
+    if resolution != 640:
+        argv += ['--detector-resolution', str(resolution)]
+    refiner = getattr(args, 'mask_refiner', 'none')
+    if refiner != 'none':
+        from farm_runtime.quality.sam2_mask_decoder import refiner_checkpoint
+        checkpoint = refiner_checkpoint(refiner, getattr(args, 'sam2_checkpoint', None),
+                                        getattr(args, 'sam3_checkpoint', None))
+        argv += ['--mask-refiner', refiner, f'--{refiner}-checkpoint', str(checkpoint)]
     discovery(argv)
     write(
         args.output / "segmentation_status.json",
@@ -1031,6 +1123,8 @@ def lift_extended(args):
             "exclusions_on",
             "--scope-alternative-budget",
             str(args.alternatives),
+            *(['--reuse-evidence-from', str(args.native)]
+              if getattr(args, 'incremental', False) else []),
             "--output",
             str(args.output / "native"),
         ]
@@ -1054,6 +1148,7 @@ def finish(args):
         args.output / "confirmation",
         current_bank=current_bank,
         candidate_pool=getattr(args, "candidate_pool", "weak"),
+        **(dict(source_core=True) if getattr(args, "source_core", False) else {}),
     )
     export(
         args.catalog,
@@ -1083,10 +1178,21 @@ def main(argv=None):
     parser.add_argument("--settings", type=Path)
     parser.add_argument("--view-budget", type=int, default=16)
     parser.add_argument("--candidate-pool", choices=("weak", "extended-native"), default="weak")
+    parser.add_argument('--source-core', action='store_true',
+                        help='Corroborate source footprints with frozen original guards.')
+    parser.add_argument('--evidence-pool', choices=('weak', 'source-conflicts'), default='weak')
+    parser.add_argument('--independent-reobservation', action='store_true',
+                        help='Accept an independently matched source mask with >=6deg parallax, including negative weak-surface evidence')
     parser.add_argument("--alternatives", type=int, default=16)
+    parser.add_argument('--incremental', action='store_true',
+                        help='Reuse unchanged native capture evidence during lift')
     for name in ["model-root", "checkpoint", "vocabulary"]:
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--confidence", type=float, default=0.25)
+    parser.add_argument('--detector-resolution', type=int, default=640)
+    parser.add_argument('--mask-refiner', choices=('none', 'sam2', 'sam3'), default='none')
+    parser.add_argument('--sam2-checkpoint', type=Path)
+    parser.add_argument('--sam3-checkpoint', type=Path)
     parser.add_argument("--world-up", type=float, nargs=3)
     args = parser.parse_args(argv)
     if args.phase != "settings" and args.settings is None:

@@ -1,0 +1,238 @@
+air conditioner
+air conditioning unit
+outdoor air conditioning unit
+heat pump
+ventilation fan
+fan
+heater
+radiator
+boiler
+water heater
+refrigerator
+freezer
+ice machine
+vending machine
+washing machine
+dryer
+dishwasher
+oven
+stove
+microwave
+coffee machine
+kettle
+toaster
+water dispenser
+water cooler
+sink
+toilet
+bathtub
+shower head
+cabinet
+wall cabinet
+cupboard
+drawer unit
+wardrobe
+locker
+tool cabinet
+storage cabinet
+workbench
+table
+desk
+counter
+chair
+stool
+bench
+sofa
+armchair
+bed
+mattress
+shelf
+shelving unit
+storage rack
+clothes rack
+coat rack
+cart
+trolley
+shopping cart
+hand truck
+wheelbarrow
+pallet jack
+forklift
+scissor lift
+boom lift
+ladder
+stepladder
+scaffolding
+machine
+industrial machine
+generator
+compressor
+pump
+motor
+electric motor
+conveyor
+press
+drill press
+lathe
+grinder
+welding machine
+vacuum cleaner
+floor scrubber
+mop
+broom
+bucket
+trash can
+recycling bin
+bin
+dumpster
+barrel
+drum
+tank
+cylinder
+gas cylinder
+fire extinguisher
+fire hose reel
+first aid kit
+electrical box
+electrical panel
+switchboard
+control panel
+switch
+power outlet
+power strip
+cable reel
+extension cord
+cable
+hose
+pipe
+valve
+duct
+tool
+toolbox
+tool bag
+hammer
+wrench
+screwdriver
+pliers
+drill
+saw
+circular saw
+chainsaw
+clamp
+vise
+measuring tape
+level
+shovel
+rake
+spade
+pallet
+box
+cardboard box
+crate
+container
+storage container
+plastic tub
+basket
+tray
+bag
+sack
+backpack
+suitcase
+briefcase
+helmet
+hard hat
+safety vest
+glove
+boot
+shoe
+coat
+hat
+umbrella
+parasol
+monitor
+television
+computer
+laptop
+keyboard
+mouse
+printer
+scanner
+server rack
+network router
+camera
+security camera
+projector
+speaker
+microphone
+telephone
+mobile phone
+remote control
+clock
+lamp
+desk lamp
+floor lamp
+light fixture
+ceiling light
+ceiling fan
+traffic light
+street light
+sign
+wall sign
+poster
+notice board
+whiteboard
+display board
+picture frame
+mirror
+plant
+flower pot
+planter
+watering can
+cup
+mug
+glass
+bottle
+can
+plate
+bowl
+pan
+pot
+utensil
+book
+notebook
+folder
+paper stack
+car
+van
+truck
+bus
+motorcycle
+bicycle
+scooter
+trailer
+shopping basket
+traffic cone
+traffic barrier
+bollard
+parking meter
+charging station
+playground slide
+swing
+seesaw
+sandbox
+stroller
+wheelchair
+medical cart
+hospital bed
+exercise machine
+weight bench
+dumbbell
+ball
+rope
+chain
+padlock
+door handle
+window blind
+curtain
+fire hydrant
+person
