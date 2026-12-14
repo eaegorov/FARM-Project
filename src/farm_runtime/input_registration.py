@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import numpy as np
@@ -11,7 +12,7 @@ from farm_runtime.camera_alignment import match_render_to_source, refine_camera_
 
 
 def register_preparation_views(
-    views, identities, geometries, source_paths, *, scale, render, read_source
+    views, identities, geometries, source_paths, *, scale, render, read_source, match_workers=1
 ):
     """Return trusted views in original order; never change intrinsics or rig scale.
 
@@ -26,37 +27,48 @@ def register_preparation_views(
     groups = defaultdict(list)
     for index, identity in enumerate(identities):
         groups[identity.timestamp].append(index)
+    if not isinstance(match_workers, int) or match_workers < 1:
+        raise ValueError("positive registration worker count required")
+
+    def observe(index, rendered, depth, alpha):
+        view = views[index]
+        width, height, K = geometries[index]
+        rgb = np.ascontiguousarray(
+            read_source(source_paths[index], view, width, height)[..., ::-1]
+        )
+        pose = view.camera_to_world.copy()
+        pose[:3, 3] *= scale
+        points, pixels, _ = match_render_to_source(
+            np.clip(rendered * 255, 0, 255).astype(np.uint8),
+            rgb, depth, alpha, K, pose,
+        )
+        return dict(points_world_m=points, pixels=pixels, K=K,
+                    T_world_cam=pose, shape_hw=(height, width))
+
+    def render_view(index):
+        width, height, K = geometries[index]
+        return render(views[index], K, width, height)
+
+    # Keep CUDA rendering on the calling thread. Only source reads and feature
+    # extraction overlap successive renders. Fit each rig in its original order.
+    order = [i for indices in groups.values() for i in indices]
+    matched = {}
+    if match_workers > 1:
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=match_workers) as pool:
+            for index in order:
+                if len(pending) >= match_workers:
+                    i, job = pending.popleft()
+                    matched[i] = job.result()
+                pending.append((index, pool.submit(observe, index, *render_view(index))))
+            for i, job in pending:
+                matched[i] = job.result()
     corrected = list(views)
     retained = []
     audit = []
     for timestamp, indices in groups.items():
-        observations = []
-        for index in indices:
-            view = views[index]
-            width, height, K = geometries[index]
-            rgb = np.ascontiguousarray(
-                read_source(source_paths[index], view, width, height)[..., ::-1]
-            )
-            rendered, depth, alpha = render(view, K, width, height)
-            pose = view.camera_to_world.copy()
-            pose[:3, 3] *= scale
-            points, pixels, matches = match_render_to_source(
-                np.clip(rendered * 255, 0, 255).astype(np.uint8),
-                rgb,
-                depth,
-                alpha,
-                K,
-                pose,
-            )
-            observations.append(
-                dict(
-                    points_world_m=points,
-                    pixels=pixels,
-                    K=K,
-                    T_world_cam=pose,
-                    shape_hw=(height, width),
-                )
-            )
+        observations = [matched[i] if match_workers > 1 else observe(i, *render_view(i))
+                        for i in indices]
         poses, report = refine_camera_rig(observations)
         already_aligned = report.get(
             "validation_before_px", float("inf")

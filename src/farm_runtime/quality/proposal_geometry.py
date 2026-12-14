@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from collections import Counter
 from dataclasses import asdict
 import json
@@ -150,14 +151,21 @@ def main(argv=None):
         action="store_true",
         help="Experimental: align sparse surface proximity with the existing depth tolerance.",
     )
+    parser.add_argument("--foreground-depth-mode", action="store_true")
+    parser.add_argument("--dinov3", type=Path)
     args = parser.parse_args(argv)
     if args.output.exists():
         raise ValueError("output directory must be new")
     started = time.monotonic()
     policy = GeometryPolicy(
+        foreground_depth_mode=args.foreground_depth_mode,
         partial_view_association=args.partial_view_association,
         depth_consistent_proximity=args.depth_consistent_association,
     )
+    encoder = None
+    if args.dinov3:
+        from farm_runtime.quality.visual_association import patch_encoder
+        encoder = patch_encoder(args.dinov3)
     _, observations = read_observations(args.proposals)
     if args.views_from:
         _, selection = read_observations(args.views_from)
@@ -242,6 +250,7 @@ def main(argv=None):
                 depth_artifact=describe_file(depth_path),
             )
         )
+        first_node = len(nodes)
         for members in equivalents:
             representative = members[0]
             mask = masks[representative]
@@ -266,10 +275,16 @@ def main(argv=None):
             detection = obs["detections"][representative]
             if "source_priority" in detection:
                 row["source_priority"] = detection["source_priority"]
+            row["score"] = float(detection["score"])
             row["id"] = len(nodes)
             node_rows.append(row)
             nodes.append(dict(**row, mask=mask, points=points))
             cloud_arrays[f"node_{row['id']:04d}"] = points
+        if encoder and len(nodes) > first_node:
+            batch = nodes[first_node:]
+            for node, vector in zip(batch, encoder.encode(obs, [n["mask"] for n in batch])):
+                node["descriptor"] = vector
+                cloud_arrays[f"descriptor_{node['id']:04d}"] = vector
     build_seconds = time.monotonic() - started
     before = time.monotonic()
     components, evidence = associate(nodes, frames, policy)
@@ -295,13 +310,14 @@ def main(argv=None):
     np.savez_compressed(args.output / "surface_points.npz", **cloud_arrays)
     sheets = review_groups(
         group_rows, nodes, {r["name"]: r for r in observations}, frames, args.output
-    )
+    ) if os.environ.get('FARM_EMIT_DEBUG_VISUALS', '1') == '1' else []
     write_json(args.output / "evidence.json", evidence)
     write_json(
         args.output / "manifest.json",
         dict(
             schema="farm.proposal-surface-association.v1",
             policy=asdict(policy),
+            visual_features=encoder.assets if encoder else None,
             inputs={
                 "proposals": describe_file(args.proposals),
                 "transients": describe_file(args.transients),

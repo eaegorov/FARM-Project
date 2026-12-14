@@ -50,7 +50,7 @@ def resolve_catalog_file(descriptor, catalog_path):
     raise ValueError("catalog artifact missing from its verified provenance chain")
 
 
-def export(catalog_path, output, world_up):
+def export(catalog_path, output, world_up, *, separate_empty=False):
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
 
     catalog_path, output = Path(catalog_path).resolve(), Path(output).resolve()
@@ -194,6 +194,11 @@ def export(catalog_path, output, world_up):
                 path=str(output / "geometry_review.json"),
             ),
         )
+        if separate_empty:
+            result.setdefault("empty_candidates", []).extend(
+                row for row in result["objects"] if row["native_gaussians"] == 0
+            )
+            result["objects"] = [row for row in result["objects"] if row["native_gaussians"]]
         write_json(staged / "catalog.json", result)
         if output.exists():
             raise ValueError("final geometry output appeared during export")
@@ -206,8 +211,9 @@ def main(argv=None):
     p.add_argument("--catalog", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--world-up", type=float, nargs=3, required=True)
+    p.add_argument("--separate-empty", action="store_true")
     args = p.parse_args(argv)
-    result = export(args.catalog, args.output, args.world_up)
+    result = export(args.catalog, args.output, args.world_up, separate_empty=args.separate_empty)
     print(
         json.dumps({k: result[k] for k in ("records", "changed_boxes", "seconds")}),
         flush=True,

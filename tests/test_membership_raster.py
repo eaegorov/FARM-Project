@@ -15,6 +15,21 @@ def test_original_row_membership_rejects_overlaps_and_invalid_coordinates():
             _membership_columns(5, [np.asarray(indices)])
 
 
+def test_binary_intersections_match_full_mask_counts_across_blocks():
+    torch = pytest.importorskip("torch")
+    from farm_runtime.quality.catalog_observations import intersection_counts
+
+    rng = np.random.default_rng(42)
+    a = rng.random((1025, 1024, 3)) > .3
+    b = rng.random((2, 1025, 1024)) > .6
+    expected = np.array([[(mask & col).sum() for col in a.transpose(2, 0, 1)] for mask in b])
+    for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+        got = intersection_counts(torch.tensor(a, device=device), torch.tensor(b, device=device))
+        np.testing.assert_array_equal(got.cpu().numpy(), expected)
+    with pytest.raises(ValueError, match="binary"):
+        intersection_counts(torch.tensor(a).float(), torch.tensor(b))
+
+
 @pytest.mark.parametrize('offscreen', [False, True])
 def test_packed_membership_matches_dense_scene_including_empty_tiles(tmp_path, offscreen):
     torch = pytest.importorskip('torch')

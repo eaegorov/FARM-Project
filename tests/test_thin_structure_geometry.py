@@ -37,6 +37,22 @@ def test_distance_weighting_preserves_thin_parts_when_thick_anchor_prevents_lega
     assert not after[~raw].any() and after[20, 20] == 1
 
 
+def test_distance_weights_match_exact_l2_at_borders_and_holes():
+    import cv2
+
+    policy = profile(2)["mask"]
+    rng = np.random.default_rng(42)
+    for shape in [(1, 1), (2, 17), (41, 32)]:
+        for fraction in (0, .35, .95, 1.):
+            raw = rng.random(shape) < fraction
+            distance = cv2.distanceTransform(
+                np.pad(raw.astype(np.uint8), 1), cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+            )[1:-1, 1:-1]
+            expected = np.where(raw, np.where(distance >= 2., policy["inlier_weight"],
+                                              policy["raw_interior_weight"]), 0.).astype(np.float32)
+            np.testing.assert_array_equal(lift.positive_mask_weights(raw, raw, policy), expected)
+
+
 def test_native_mask_path_preserves_guard_unknown_and_exclusion(tmp_path):
     raw = np.zeros((64, 64), bool)
     raw[8:36, 8:28] = True
@@ -130,3 +146,25 @@ def test_explicit_v2_profile_is_fingerprinted_for_native_and_evidence(tmp_path):
         if stage["id"] in ("native", "native_evidence"):
             assert str(args.native_config) in stage["command"]
             assert str(args.native_config) in stage["fingerprint_inputs"]
+
+
+def test_remote_surface_cannot_reopen_search_through_hollow_core(tmp_path, monkeypatch):
+    raw = np.ones((8, 8), bool)
+    depth = np.full(raw.shape, 8., np.float32)
+    path = tmp_path / "depth.npy"
+    np.save(path, depth)
+    frame = SimpleNamespace(image_id=0, physical_timestamp="10", K=np.diag([80., 80., 1.]),
+                            T_world_cam=np.eye(4), depth_path=path)
+    run = SimpleNamespace(frame=lambda _: frame, rgbd_config=dict(depth_min_m=.1, depth_max_m=10))
+    obj = SimpleNamespace(object_id=1, observations=[SimpleNamespace(image_id=0)],
+                          center_m=np.array([0., 0., 2.]), rotation=np.eye(3), dimensions_m=np.ones(3))
+    gs = SimpleNamespace(means_m=np.array([[.05, .05, 8.]]),
+                         radius_m=np.array([.01]), opacity_cpu=np.ones(1))
+    monkeypatch.setattr(lift, "_load_view_masks", lambda *a: ({1: dict(raw=raw)}, None, [], {}))
+    monkeypatch.setattr(lift, "load_observation_exclusion", lambda *a: (None, None))
+    cfg = profile(2)
+    assert lift.mask_surface_candidates(run, obj, gs, dict(build_timestamps=["10"]), cfg)[0].tolist() == [0]
+    cfg["candidate"]["foreground_depth_mode"] = True
+    ids, audit = lift.mask_surface_candidates(run, obj, gs, dict(build_timestamps=["10"]), cfg)
+    assert not len(ids)
+    assert audit["source_views"][0]["remote_seeds_rejected"] > 0

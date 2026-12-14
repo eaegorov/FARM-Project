@@ -10,6 +10,7 @@ import argparse
 import gc
 import json
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
@@ -397,9 +398,10 @@ def main(argv=None):
     if used_reviewer:
         del reviewer
         gc.collect()
-        import torch
-
-        torch.cuda.empty_cache()
+        # A CPU reviewer cannot hold a CUDA cache. Avoid loading an unused backend.
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
     packed, outputs = {}, []
     sam_seconds = 0.0
     for (

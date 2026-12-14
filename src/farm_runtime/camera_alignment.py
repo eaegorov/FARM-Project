@@ -7,9 +7,14 @@ split spatially before fitting; validation pixels do not optimize the pose.
 from __future__ import annotations
 
 import os
+from threading import Lock
 import cv2
 import numpy as np
 from farm_runtime.quality.descriptor_matching import mutual_descriptor_matches
+
+
+# Bound concurrent registration to a single GPU descriptor matrix.
+_DESCRIPTOR_LOCK = Lock()
 
 
 def match_render_to_source(rendered, source, depth, alpha, K, T_world_cam):
@@ -24,8 +29,11 @@ def match_render_to_source(rendered, source, depth, alpha, K, T_world_cam):
     ks, ds = sift.detectAndCompute(cv2.cvtColor(source, cv2.COLOR_RGB2GRAY), None)
     if dr is None or ds is None or min(len(dr), len(ds)) < 2:
         return np.empty((0, 3)), np.empty((0, 2)), {"matches": 0}
-    matches = mutual_descriptor_matches(dr, ds,
-        use_cuda=os.environ.get('FARM_GPU_DESCRIPTOR_MATCH') == '1')
+    if os.environ.get('FARM_GPU_DESCRIPTOR_MATCH') == '1':
+        with _DESCRIPTOR_LOCK:
+            matches = mutual_descriptor_matches(dr, ds, use_cuda=True)
+    else:
+        matches = mutual_descriptor_matches(dr, ds, use_cuda=False)
     pr = np.array([kr[m.queryIdx].pt for m in matches], np.float64).reshape(-1, 2)
     ps = np.array([ks[m.trainIdx].pt for m in matches], np.float64).reshape(-1, 2)
     x, y = np.rint(pr).astype(int).T

@@ -101,6 +101,16 @@ def test_export_preserves_exact_bank_texts_empty_objects_and_input(source, tmp_p
     assert saved == (output / "catalog.json").read_bytes()
 
 
+def test_empty_slots_are_audited_separately_for_production(source, tmp_path):
+    path, original, bank = source
+    output = tmp_path / "production"
+    export(path, output, [0, 0, 1], separate_empty=True)
+    data = json.loads((output / "catalog.json").read_text())
+    assert data["empty_candidates"] == original["objects"][1:]
+    assert len(data["objects"]) == 1
+    assert (output / "object_masks.npz").read_bytes() == bank.read_bytes()
+
+
 def test_alternative_bank_is_copied_from_verified_ancestor(source, tmp_path):
     path, original, _ = source
     alternate = path.parent / "scope_alternatives/a.npz"

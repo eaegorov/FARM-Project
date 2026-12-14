@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import os
 from pathlib import Path
 import time
@@ -44,11 +45,28 @@ MASKED_APPEARANCE_PROMPT = APPEARANCE_PROMPT.replace(
 
 COMPACT_MASKED_APPEARANCE_PROMPT = (
     'Name the target candidate and describe its visible appearance. Each sheet has two panels: '
-    'PHOTO CONTEXT is original RGB with a yellow rectangle locating the target crop; '
+    'PHOTO CONTEXT is the original scene. Identify the target by its pixels in the right panel. '
     'MASKED PHOTO preserves the target crop\'s actual RGB on neutral gray. Gray hides irrelevant '
     'pixels and never establishes material, a surface or an object part. '
+    'Omit text, logos and annotations. Avoid the words box, mask and sheet in captions. '
     + APPEARANCE_PROMPT[APPEARANCE_PROMPT.index('Describe the candidate'):]
 )
+
+
+def appearance_prompt(prompt, geometry, *, scale_verified=False):
+    """Use observed aspect and scale as soft evidence. Never imply metric calibration."""
+    if not geometry:
+        return prompt
+    dims = geometry["dimensions_m"]
+    if len(dims) != 3 or not all(math.isfinite(x) and x >= 0 for x in dims) or max(dims) <= 0:
+        raise ValueError("invalid observed dimensions")
+    unit = "metres" if scale_verified else "scene units (scale unverified, not metres)"
+    size = " x ".join(f"{d:.2g}" for d in dims)
+    ratio = " : ".join(f"{d/max(dims):.2f}" for d in dims)
+    return (f"Observed 3D extent {size} {unit}, aspect ratio {ratio}. "
+            "Extent can be partial or include outliers. Check plausibility, avoid scale or "
+            "function claims and do not quote dimensions. Describe only visible physical features. "
+            + prompt)
 
 
 def validate_appearance(text, image_ids):
@@ -61,6 +79,9 @@ def validate_appearance(text, image_ids):
         raise ValueError("appearance text fields must be strings")
     if not value["label"].strip() or not value["caption"].strip():
         raise ValueError("nonempty label/caption required")
+    if re.search(r"\b(?:yellow rectangle|bounding box|highlight(?:ed|ing)?|mask(?:ed|ing)?|sheet|annotation|outline[ds]? in yellow)\b",
+                 value["caption"], re.IGNORECASE):
+        raise ValueError("caption describes a review annotation")
     ids = value["observed_image_ids"]
     if (
         not isinstance(ids, list)

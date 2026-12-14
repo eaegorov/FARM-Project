@@ -16,8 +16,6 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
-import torch
-
 from scene_graph.captioning.evidence import evidence_event_id, evidence_view_ids
 from scene_graph.captioning.label_contract import assess_open_vocabulary_label
 
@@ -66,7 +64,7 @@ DEFAULT_POLICY = AcceptancePolicy()
 def _canonical_member_tuple(value: object) -> tuple[int, ...]:
     if value is None or isinstance(value, (str, bytes)):
         return ()
-    if isinstance(value, torch.Tensor):
+    if hasattr(value, "detach"):
         value = value.detach().cpu().reshape(-1).tolist()
     try:
         members = tuple(int(member) for member in value)
@@ -83,7 +81,7 @@ def _normalise_category(value: object) -> str:
 
 
 def _as_list(value: object) -> list[Any]:
-    if isinstance(value, torch.Tensor):
+    if hasattr(value, "detach"):
         return value.detach().cpu().tolist()
     if isinstance(value, list):
         return value
@@ -611,7 +609,7 @@ def classify_pair_records(
 
 def _indexed_scalar(state: Mapping[str, Any], key: str, index: int) -> float:
     values = state.get(key)
-    if isinstance(values, torch.Tensor) and values.ndim > 0 and index < int(values.shape[0]):
+    if hasattr(values, "detach") and values.ndim > 0 and index < int(values.shape[0]):
         number = _finite_float(values[index].item())
         return number or 0.0
     sequence = _as_list(values)
@@ -733,6 +731,8 @@ def apply_presentation_holdouts(
     groups = list(original_groups) if len(original_groups) == size else [[] for _ in range(size)]
     original_reasons = _as_list(state.get("object_duplicate_reason"))
     reasons = list(original_reasons) if len(original_reasons) == size else [""] * size
+    import torch
+
     original_canonical = state.get("object_duplicate_canonical_id")
     if isinstance(original_canonical, torch.Tensor) and original_canonical.numel() == size:
         canonical = original_canonical.detach().clone().reshape(-1)

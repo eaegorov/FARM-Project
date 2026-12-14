@@ -27,6 +27,7 @@ def remote_component_mask(
     policy: Mapping[str, Any],
     *,
     protected_rows: np.ndarray | None = None,
+    purity: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Propose small, distant islands around a dominant connected surface.
 
@@ -66,9 +67,19 @@ def remote_component_mask(
     dominant = int(sizes.argmax())
     fraction = float(sizes[dominant] / len(points))
     audit.update(components=count, dominant_fraction=fraction)
-    if fraction < float(policy["minimum_dominant_fraction"]):
-        audit["reason"] = "no_dominant_surface"
-        return removed, audit
+    fragmented = fraction < float(policy["minimum_dominant_fraction"])
+    if fragmented:
+        if purity is None or protected_rows is None or not protected_rows.any():
+            audit["reason"] = "no_dominant_surface"
+            return removed, audit
+        if purity.shape != (len(points),) or not np.isfinite(purity).all():
+            raise ValueError("one finite VJP purity per row required")
+        center = np.median(points[protected_rows], axis=0)
+        distances = np.linalg.norm(points - center, axis=1)
+        scale = max(np.median(distances[protected_rows]), connection["minimum_connection_radius_m"])
+        votes = np.bincount(labels, weights=purity * protected_rows / (1 + distances / scale))
+        dominant = int(votes.argmax())
+        audit.update(anchor="protected_core_vjp", anchor_rows=int(sizes[dominant]))
     main = points[labels == dominant]
     # Rotation/translation invariant extent. All main points contribute, so an
     # already extended component cannot make the separation threshold tighter.
@@ -86,6 +97,12 @@ def remote_component_mask(
         (sizes <= float(policy["maximum_component_fraction"]) * len(points))
         & (gap > separation)
     )
+    if fragmented:
+        # Keep supported fragments even if only part of the component has
+        # independent votes. Zero evidence is unknown, not a negative.
+        avg = np.bincount(labels, weights=purity) / sizes
+        candidates &= (avg > 0) & (avg < 0.85)
+        candidates &= np.bincount(labels[protected_rows], minlength=count) == 0
     candidates[dominant] = False
     if protected_rows is not None:
         supported = np.bincount(labels[protected_rows], minlength=count)

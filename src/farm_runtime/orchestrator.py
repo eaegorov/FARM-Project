@@ -506,6 +506,7 @@ def _safe_run_id(value: str) -> str:
 class RunOrchestrator:
     def __init__(self, plan: Plan):
         self.plan = plan
+        self._workers = None
         self.scene_root = plan.output_root / plan.scene_id
         self.runs_root = self.scene_root / "runs"
 
@@ -781,10 +782,12 @@ class RunOrchestrator:
             self._validate_inputs(resolved)
             # Narrow the validation-to-spawn window after all state setup.
             self._validated_execution_root(run_dir)
+            env = (self._workers.prepare(resolved.stage, resolved.env)
+                   if self._workers else resolved.env)
             result = run_monitored_process(
                 resolved.command,
                 cwd=resolved.cwd,
-                env=resolved.env,
+                env=env,
                 stdout_path=attempt_dir / "stdout.log",
                 stderr_path=attempt_dir / "stderr.log",
                 telemetry_path=attempt_dir / "telemetry.jsonl",
@@ -1010,6 +1013,8 @@ class RunOrchestrator:
         dependency_fingerprints: dict[str, str] = {}
         stage_actions: dict[str, str] = {}
         started_monotonic = time.monotonic()
+        from .worker_pool import WorkerPool
+        self._workers = WorkerPool(self.plan, run_dir)
         primary_error: Exception | None = None
         cleanup_error: Exception | None = None
         try:
@@ -1031,16 +1036,21 @@ class RunOrchestrator:
                 if can_skip:
                     self._validated_execution_root(run_dir)
                     dependency_fingerprints[stage_id] = fingerprint
+                    self._workers.after(stage_id)
                     stage_actions[stage_id] = "resumed-cache"
                     continue
                 self._run_stage(resolved, run_dir, fingerprint, inputs)
+                self._workers.after(stage_id)
                 dependency_fingerprints[stage_id] = fingerprint
                 stage_actions[stage_id] = "executed"
         except Exception as exc:
             primary_error = exc
         finally:
             try:
-                self._run_finalizers(run_dir)
+                try:
+                    self._workers.close()
+                finally:
+                    self._run_finalizers(run_dir)
             except Exception as exc:
                 cleanup_error = exc
 

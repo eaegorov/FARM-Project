@@ -19,9 +19,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
-
-from scene_graph.map_update.mask_observations import resolve_object_mask_observations
 
 
 TEXT_TASK = (
@@ -97,6 +94,8 @@ def _rows(payload: dict[str, Any], expected: int) -> list[list[float]]:
 
 
 def _load(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    import torch
+
     wrapper = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(wrapper, dict):
         raise ValueError("expected a FARM state dictionary")
@@ -107,6 +106,8 @@ def _load(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _ids_and_active(state: dict[str, Any]) -> tuple[list[int], list[bool]]:
+    import torch
+
     means = state.get("means")
     count = int(means.shape[0]) if isinstance(means, torch.Tensor) else len(state.get("object_id") or [])
     ids_value = state.get("object_id")
@@ -159,6 +160,8 @@ def _mean(vectors: list[list[float]]) -> list[float]:
 
 
 def _save_atomic(wrapper: dict[str, Any], path: Path) -> None:
+    import torch
+
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
@@ -229,6 +232,8 @@ def main() -> int:
     else:
         if not args.mask_root:
             raise ValueError("--mode vl requires at least one --mask-root")
+        from scene_graph.map_update.mask_observations import resolve_object_mask_observations
+
         mask_index = resolve_object_mask_observations(
             state, [root.expanduser().resolve() for root in args.mask_root]
         )

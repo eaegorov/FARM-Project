@@ -66,7 +66,7 @@ class CandidateSpatialIndex:
         return self.radius(centre, radius)
 
 
-def backproject_mask_surface(mask, depth, K, pose, *, stride, depth_min, depth_max):
+def backproject_mask_surface(mask, depth, K, pose, *, stride, depth_min, depth_max, foreground_depth_mode=False):
     """Return metric surface samples and a bound for the skipped pixel spacing."""
     mask = np.asarray(mask, dtype=bool)
     depth = np.asarray(depth)
@@ -85,6 +85,10 @@ def backproject_mask_surface(mask, depth, K, pose, *, stride, depth_min, depth_m
     # components that could fall between a regular sampling lattice.
     valid = mask & np.isfinite(depth) & (depth >= depth_min) & (depth <= depth_max)
     y, x = np.nonzero(valid)
+    if foreground_depth_mode:
+        from farm_runtime.depth_modes import foreground_samples
+        near = foreground_samples(depth[y, x])
+        y, x = y[near], x[near]
     cells = (y // stride) * ((depth.shape[1] + stride - 1) // stride) + x // stride
     _, keep = np.unique(cells, return_index=True)
     y, x = y[keep], x[keep]

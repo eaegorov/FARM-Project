@@ -7,6 +7,7 @@ source PLY row order, registered native depth and existing contribution gates.
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import replace
 import json
 import re
@@ -400,7 +401,7 @@ def geometry_preparation_policy(config, world_up):
     root = Path(__file__).resolve().parents[3]
     sources = [Path(__file__).resolve(), root / 'src/farm_runtime/obb_proposals.py',
                root / 'src/farm_runtime/native_object_geometry.py',
-               root / 'scripts/geometry/refine_farm_object_geometry.py']
+               root / 'src/farm_runtime/robust_obb.py']
     return dict(config_sha256=json_digest(config), world_up=[float(x) for x in world_up],
                 numpy_version=np.__version__, producer_sources=[describe_file(p) for p in sources])
 
@@ -422,7 +423,7 @@ def prepare_geometry(
     The resulting masks and boxes remain development-only.
     """
     from farm_runtime.obb_proposals import fit_surface_envelope, z_up_rotation
-    from scripts.geometry.refine_farm_object_geometry import _fit_robust_obb
+    from farm_runtime.robust_obb import _fit_robust_obb
 
     z_up_rotation(world_up)  # Validate before using gravity in the existing fitter.
     recovery, extra, extra_masks = {}, {}, {}
@@ -1117,6 +1118,8 @@ def main(argv=None):
     for name in ("ply", "config", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument('--replacement-source', type=Path,
+                        help='Reuse unchanged measurements after object-local mask replacements')
     parser.add_argument('--reuse-evidence-from', type=Path,
                         help='Reuse exact append-only capture evidence from an earlier native manifest')
     parser.add_argument(
@@ -1131,6 +1134,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.prepared_input and (not args.geometry or args.recovery_validation or args.recovery_supplement):
         raise ValueError('cached preparation requires geometry without new recovery observations')
+    if args.replacement_source and (not args.input or args.mode != 'exclusions_on' or args.reuse_evidence_from):
+        raise ValueError('mask replacement requires one prepared input in exclusions_on mode')
     if args.reuse_evidence_from and args.mode != 'exclusions_on':
         raise ValueError('incremental lift requires --mode exclusions_on')
     if args.output.exists():
@@ -1217,15 +1222,20 @@ def main(argv=None):
         )
         tick = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
-        evidence, candidates = lift.build_candidates(variant, gaussians, split, config)
         incremental = None
-        if args.reuse_evidence_from:
-            from farm_runtime.quality.incremental_lift import measure_with_previous
-            build_rows, timing, incremental = measure_with_previous(args.reuse_evidence_from,
-                gaussians, variant, split, input_manifest, evidence, config, mode)
+        if args.replacement_source:
+            from farm_runtime.quality.incremental_lift import measure_replacements
+            evidence, candidates, build_rows, timing, incremental = measure_replacements(
+                args.replacement_source, gaussians, variant, split, input_manifest, config)
         else:
-            build_rows, timing = lift.accumulate_build_evidence(
-                gaussians, variant, split, evidence, config)
+            evidence, candidates = lift.build_candidates(variant, gaussians, split, config)
+            if args.reuse_evidence_from:
+                from farm_runtime.quality.incremental_lift import measure_with_previous
+                build_rows, timing, incremental = measure_with_previous(args.reuse_evidence_from,
+                    gaussians, variant, split, input_manifest, evidence, config, mode)
+            else:
+                build_rows, timing = lift.accumulate_build_evidence(
+                    gaussians, variant, split, evidence, config)
         owner, confidence, support, object_rows, conflicts, blocked = lift.make_claims(
             evidence, table.count, config
         )
@@ -1336,7 +1346,7 @@ def main(argv=None):
         elapsed = time.monotonic() - tick
         visuals = reverse_review(
             gaussians, variant, bank, config, input_manifest, dest / "visuals"
-        )
+        ) if os.environ.get('FARM_EMIT_DEBUG_VISUALS', '1') == '1' else []
         report = dict(
             mode=mode,
             native_build_seconds=elapsed,

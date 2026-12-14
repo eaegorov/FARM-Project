@@ -227,6 +227,7 @@ def test_masked_appearance_preserves_target_rgb_and_hides_background(tmp_path):
     np.testing.assert_array_equal(
         np.asarray(full)[:, :1040], np.asarray(masked)[:, :1040]
     )
+    np.testing.assert_array_equal(np.asarray(masked)[32:540, 520:1028], rgb)
     tile = np.asarray(masked)[32:540, 1040:1548]
     np.testing.assert_array_equal(tile[mask], rgb[mask])
     assert (tile[~mask] == 128).all()

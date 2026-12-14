@@ -121,21 +121,7 @@ def surface_components(points, source_timestamps, radii_m, *, neighbors=16):
         raise ValueError("finite points, positive radii and neighbors required")
     if not len(points):
         return np.empty(0, np.int32), []
-    distances, indices = cKDTree(points).query(
-        points, k=min(neighbors + 1, len(points))
-    )
-    distances, indices = distances.reshape(len(points), -1), indices.reshape(
-        len(points), -1
-    )
-    source = np.broadcast_to(np.arange(len(points))[:, None], indices.shape)
-    keep = (source != indices) & (
-        distances <= np.minimum(radii[:, None], radii[indices])
-    )
-    graph = coo_matrix(
-        (np.ones(int(keep.sum()), bool), (source[keep], indices[keep])),
-        shape=(len(points), len(points)),
-    ).tocsr()
-    count, labels = connected_components(graph, directed=False)
+    count, labels = connected_surfaces(points, radii, neighbors)
     weights = np.zeros(len(points))
     for timestamp in np.unique(timestamps):
         selected = timestamps == timestamp
@@ -162,3 +148,22 @@ def surface_components(points, source_timestamps, radii_m, *, neighbors=16):
         )
         row["automatic_removal_allowed"] = False
     return labels, rows
+
+
+def connected_surfaces(points, radii, neighbors=16):
+    """Return local component IDs without materializing diagnostic records."""
+    distances, indices = cKDTree(points).query(
+        points, k=min(neighbors + 1, len(points))
+    )
+    distances, indices = distances.reshape(len(points), -1), indices.reshape(
+        len(points), -1
+    )
+    source = np.broadcast_to(np.arange(len(points))[:, None], indices.shape)
+    keep = (source != indices) & (
+        distances <= np.minimum(radii[:, None], radii[indices])
+    )
+    graph = coo_matrix(
+        (np.ones(int(keep.sum()), bool), (source[keep], indices[keep])),
+        shape=(len(points), len(points)),
+    ).tocsr()
+    return connected_components(graph, directed=False)

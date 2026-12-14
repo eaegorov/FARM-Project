@@ -19,7 +19,6 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from scripts.semantics.review_farm_object_crops import (
     choose_crops,
@@ -48,12 +47,7 @@ from scene_graph.captioning.label_contract import (
     normalize_open_noun,
     shared_explicit_form_hypernym,
 )
-from scene_graph.map_update.mask_observations import resolve_object_mask_observations
-
-try:
-    from scene_graph.map_update.filtering import UNINFORMATIVE_YOLOE_LABELS
-except ImportError:
-    UNINFORMATIVE_YOLOE_LABELS = set()
+from scene_graph.yoloe_labels import UNINFORMATIVE_YOLOE_LABELS
 
 
 BLIND_RECHECK_PROMPT = """The images are automatically selected masked views of
@@ -791,6 +785,8 @@ def main() -> int:
     probable_conf = float(np.clip(args.probable_confidence, min_conf, 1.0))
     detector_votes = load_detector_votes(args.scene_state)
     if args.scene_state:
+        import torch
+
         wrapper = torch.load(
             args.scene_state.expanduser(), map_location="cpu", weights_only=False
         )
@@ -804,6 +800,8 @@ def main() -> int:
     else:
         scene_state = {"object_id": [int(row["id"]) for row in rows]}
     metric_context_hydration = hydrate_rows_from_state(rows, scene_state)
+    from scene_graph.map_update.mask_observations import resolve_object_mask_observations
+
     mask_index = resolve_object_mask_observations(
         scene_state,
         mask_dir,

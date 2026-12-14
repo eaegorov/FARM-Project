@@ -126,14 +126,18 @@ def union_vocabulary(scene, core, output, *, maximum_terms=80, ensure_person=Fal
     )
     if vocabulary_profile not in ("legacy", "v2"):
         raise ValueError("unknown vocabulary profile")
+    structures = {s.strip().casefold() for s in document["categories"].get("structures", {})}
+
     def object_term(term):
         if vocabulary_profile == "legacy":
             return True
-        from farm_runtime.quality.region_semantics import is_building_surface_name
+        from farm_runtime.quality.region_semantics import context_kind, is_building_surface_name
+        if term.casefold() in structures or context_kind(term):
+            return False
         return term not in {
             "floor", "wall", "ceiling", "ground", "roof", "road", "pavement", "asphalt",
             "driveway", "facade", "building", "alley", "avenue", "window", "door",
-            "grass", "conifer", "pine", "battleship", "army tank", "badlands", "chalet", "baozi", "amethyst",
+            "sky", "cloud", "clouds", "grass", "conifer", "pine", "battleship", "army tank", "badlands", "chalet", "baozi", "amethyst",
         } and not any(is_building_surface_name(term, surface) for surface in ("floor", "wall", "ceiling"))
     terms = [term for term in terms if object_term(term)]
     if type(maximum_terms) is not int or not 1 <= maximum_terms <= 2048:
@@ -788,6 +792,7 @@ def apply_refinement(args):
             [
                 "--input",
                 str(checked_file(selection["output_input"])),
+                *(["--replacement-source", str(args.native)] if getattr(args, "reuse_unchanged", False) else []),
                 "--ply",
                 str(checked_file(native["source_ply"])),
                 "--config",
@@ -928,6 +933,34 @@ def semantics(args):
     )
 
 
+def _worker_settings(args):
+    cache = args.yoloe_model_root.parent
+    detector = args.detector_path or cache / "runtimes/ultralytics-8.4.144"
+    paths = [args.rgbd, args.ply, args.yoloe_model_root, args.vlm_model, detector,
+             args.dinov3, args.yoloe_checkpoint, args.sam3_checkpoint, *args.worker_read_root]
+    if args.confirmation_settings:
+        settings = read(args.confirmation_settings)
+        paths.append(args.confirmation_settings)
+        paths.extend(settings.get(k) for k in ("colmap_model", "image_root", "historical_split_packet"))
+    if args.vlm_model.parent.name == "snapshots":
+        paths.append(args.vlm_model.parent.parent)  # Hugging Face blob symlinks
+    roots = []
+    for path in sorted({Path(p).absolute() for p in paths if p}, key=lambda p: len(p.parts)):
+        if not any(path.is_relative_to(parent) for parent in roots):
+            roots.append(path)
+    preload = {}
+    if args.reuse_run_caches and args.yoloe_checkpoint and args.sam3_checkpoint:
+        preload = dict(detector=[str(args.yoloe_checkpoint), str(args.sam3_checkpoint / 'model.safetensors')],
+                       geometry=[str(args.ply)])
+    renderer_sh_degree = None
+    if preload and args.confirmation_settings:
+        renderer_sh_degree = settings.get("preparation_config", {}).get("sh_degree", 3)
+    return dict(main_image=args.main_image, geometry_image=args.geometry_image, preload=preload,
+                renderer_sh_degree=renderer_sh_degree,
+                detector_path=str(detector), read_roots=sorted(map(str, roots)),
+                jit_cache=str((args.worker_jit_cache or cache / "farm-jit").resolve()))
+
+
 def compile_plan(args):
     """Return a normal FARM DAG; no additional execution framework."""
     separate_surfaces = getattr(args, "separate_scene_surfaces", True)
@@ -945,15 +978,17 @@ def compile_plan(args):
     depth_consistent = getattr(args, "depth_consistent_association", False)
     detector = getattr(args, "detector", "sam3")
     camera_policy = getattr(args, "camera_policy", "legacy")
+    dinov3 = getattr(args, "dinov3", None)
+    foreground_mode = getattr(args, "foreground_depth_mode", False)
     retained_primary = getattr(args, "retained_primary_plan", None)
     retained_adaptive = getattr(args, "retained_adaptive_plan", None)
-    if camera_policy not in {"legacy", "progressive"}:
+    if camera_policy not in {"legacy", "progressive", "horizon"}:
         raise ValueError("unknown camera policy")
-    if camera_policy == "progressive" and detector != "yoloe":
+    if camera_policy != "legacy" and detector != "yoloe":
         raise ValueError(
             "progressive camera selection currently requires the YOLOE profile"
         )
-    if (retained_primary or retained_adaptive) and camera_policy != "progressive":
+    if (retained_primary or retained_adaptive) and camera_policy == "legacy":
         raise ValueError("retained plans require progressive camera selection")
     model_root = getattr(args, "yoloe_model_root", None)
     checkpoint = getattr(args, "yoloe_checkpoint", None)
@@ -1069,7 +1104,7 @@ def compile_plan(args):
         alternatives=args.alternatives,
     )
     for key, maximum in dict(
-        initial=24,
+        initial=48 if camera_policy == "horizon" else 24,
         adaptive=24,
         vocabulary=24,
         native=128,
@@ -1083,11 +1118,20 @@ def compile_plan(args):
     up = np.asarray(args.world_up, float)
     if up.shape != (3,) or not np.isfinite(up).all() or np.linalg.norm(up) < 1e-8:
         raise ValueError("finite nonzero world-up required")
+    preset = getattr(args, "preset", None)
+    persistent = getattr(args, "worker_mode", None) == "persistent"
+    if persistent and args.runtimes:
+        raise ValueError("persistent workers own their Docker prefixes")
+    if preset and not confirmation_settings:
+        raise ValueError("farm-v2 requires --confirmation-settings")
     runtimes = (
         read(args.runtimes)
         if args.runtimes
         else {"main": ["${python_executable}"], "geometry": ["${python_executable}"]}
     )
+    if persistent:
+        runtimes = {name: ["${python_executable}", "-m", "farm_runtime.worker_pool"]
+                    for name in ("main", "geometry", "detector")}
     if (
         not {"main", "geometry"} <= set(runtimes)
         or set(runtimes) - {"main", "geometry", "detector"}
@@ -1106,6 +1150,8 @@ def compile_plan(args):
         raise ValueError("modern YOLOE requires an explicit isolated detector runtime")
     root = "${execution_project_root}"
     native_config = getattr(args, "native_config", None) or f"{root}/configs/quality/native_rendered_v1.json"
+    if preset and not getattr(args, "native_config", None):
+        native_config = f"{root}/configs/quality/native_rendered_v3_direct.json"
     vocabulary_profile = getattr(args, "vocabulary_profile", "legacy")
     resolution = getattr(args, "detector_resolution", 640)
     mask_refiner = getattr(args, "mask_refiner", "none")
@@ -1143,6 +1189,12 @@ def compile_plan(args):
     runtime_env = dict(FARM_RUN_FINGERPRINT_CACHE=f'{q}/cache/fingerprints',
                        FARM_TEXT_PE_CACHE=f'{q}/cache/text_pe') if reuse_run_caches else {}
     runtime_env['FARM_VLM_BACKEND'] = vlm_backend
+    if persistent:
+        runtime_env.update(FARM_PROCESS_MODEL_CACHE="1", FARM_PROCESS_GAUSSIAN_CACHE="1")
+    if preset:
+        runtime_env.update(FARM_EMIT_DEBUG_VISUALS=str(int(args.emit_debug_visuals)),
+                           FARM_DETECTOR_BATCH=str(args.detector_batch),
+                           FARM_VLM_BATCH_SIZE=str(vlm_batch_size))
     if gpu_descriptor_matching:
         runtime_env['FARM_GPU_DESCRIPTOR_MATCH'] = '1'
     if grouped_query_decode:
@@ -1186,12 +1238,15 @@ def compile_plan(args):
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "PYTHONPATH": f"{root}/src:{root}",
                     **runtime_env,
+                    **(dict(FARM_WORKER_ROLE=runtime) if persistent else {}),
                 },
                 inputs=list(map(str, inputs)),
                 outputs=[output],
                 fingerprint_inputs=[
                     *map(str, inputs),
                     "${project_root}/src/farm_runtime/quality",
+                    "${project_root}/src/farm_runtime/robust_obb.py",
+                    "${project_root}/src/farm_runtime/worker_pool.py",
                     "${project_root}/configs/quality",
                     "${project_root}/src/farm_runtime/quality_baseline.py",
                     "${project_root}/src/farm_runtime/file_fingerprints.py",
@@ -1377,11 +1432,15 @@ def compile_plan(args):
                 f"{q}/{proposals}/transients.json",
                 *(["--partial-view-association"] if partial_view else []),
                 *(["--depth-consistent-association"] if depth_consistent else []),
+                *(["--foreground-depth-mode"] if foreground_mode else []),
+                *(["--dinov3", dinov3] if dinov3 else []),
                 "--output",
                 f"{q}/{name}",
             ],
             f"{q}/{name}/manifest.json",
-            [f"{q}/{proposals}/manifest.json", f"{q}/{proposals}/transients.json"],
+            [f"{q}/{proposals}/manifest.json", f"{q}/{proposals}/transients.json",
+             *([Path(dinov3) / n for n in ("config.json", "model.safetensors", "preprocessor_config.json")]
+               if dinov3 else [])],
         )
 
     segment_primary("initial_segmentation", f"{q}/input/plan.json", args.initial_views)
@@ -1397,13 +1456,14 @@ def compile_plan(args):
             f"{q}/input/plan.json",
             "--views",
             args.adaptive_views,
+            *(up_args if camera_policy == "horizon" else []),
             *(
                 ["--explore-uncovered"]
                 if getattr(args, "explore_uncovered", False)
                 else []
             ),
             *(["--target-timestamps", target_timestamps] if target_timestamps else []),
-            *(["--allow-sibling-views"] if camera_policy == "progressive" else []),
+            *(["--allow-sibling-views"] if camera_policy != "legacy" else []),
             *(["--retained-plan", retained_adaptive] if retained_adaptive else []),
             "--output",
             f"{q}/coverage",
@@ -1861,6 +1921,7 @@ def compile_plan(args):
         stages[-1]["outputs"].append(f"{prefix}/selection/input.json")
         add("label_native", "scene-profile", [
             "apply-refinement", "--native", final_native, "--selection", selection,
+            *(["--reuse-unchanged"] if preset and not getattr(args, "native_config", None) else []),
             "--alternatives", args.alternatives, "--output", f"{prefix}/native"],
             revised_native, [final_native, selection], "geometry")
         add("label_catalog", "label-refinement-catalog", [
@@ -1981,12 +2042,19 @@ def compile_plan(args):
         prefix = f"{q}/final_geometry"
         source_catalog, source_masks = artifacts["catalog"], artifacts["native_masks"]
         add("final_geometry", "final-geometry", ["--catalog", source_catalog,
+            *(["--separate-empty"] if preset else []),
             *up_args, "--output", prefix], f"{prefix}/catalog.json",
             [source_catalog, source_masks, args.ply], "geometry")
         stages[-1]["outputs"].extend([
             f"{prefix}/object_masks.npz", f"{prefix}/geometry_review.json"])
         artifacts.update(source_final_geometry_catalog=source_catalog,
                          catalog=f"{prefix}/catalog.json", native_masks=f"{prefix}/object_masks.npz")
+    if preset:
+        prefix = f"{q}/scene_graph"
+        add("scene_graph", "scene-graph", ["--catalog", artifacts["catalog"], *up_args,
+            "--output", prefix], f"{prefix}/scene_graph.json",
+            [artifacts["catalog"], artifacts["native_masks"]], "geometry")
+        artifacts["scene_graph"] = f"{prefix}/scene_graph.json"
     for stage in stages:
         if stage['id'] in ('scene_vocabulary', 'appearance'):
             if vlm_batch_size != 1:
@@ -2005,6 +2073,9 @@ def compile_plan(args):
         artifacts=artifacts,
         quality_profile=dict(
             schema="farm.bounded-quality-profile.v1",
+            **(dict(preset=preset, detector_batch=args.detector_batch,
+                    emit_debug_visuals=args.emit_debug_visuals) if preset else {}),
+            **(dict(workers=_worker_settings(args)) if persistent else {}),
             run_caches=dict(enabled=reuse_run_caches, full_sha256='first lookup and final export',
                             reuse_guard='device/inode/size/mtime/ctime plus fresh sampled SHA256'),
             vlm=dict(backend=vlm_backend, batch_size=vlm_batch_size, compact_panels=compact_panels,
@@ -2014,8 +2085,9 @@ def compile_plan(args):
                 backend=detector,
                 checkpoint=str(checkpoint) if checkpoint else None,
                 labels_are_hypotheses=True,
-                association=("geometry_and_native_view_consensus" if native_consensus else "geometry"),
-                visual_features_used=False,
+                association=("geometry_and_native_view_consensus" if native_consensus else
+                             "geometry_and_dinov3" if dinov3 else "geometry"),
+                visual_features_used=bool(dinov3),
                 **(dict(resolution=resolution) if resolution != 640 else {}),
                 **(dict(mask_refiner=mask_refiner, **{f"{mask_refiner}_checkpoint": str(local_refiner)},
                         refiner_scope=('initial_adaptive_and_confirmation' if confirm_surface
@@ -2133,6 +2205,7 @@ def main(argv=None):
     q.add_argument("--alternatives", type=int, default=16)
     q.add_argument("--world-up", type=float, nargs=3, required=True)
     q = command("apply-refinement", ["native", "selection"])
+    q.add_argument("--reuse-unchanged", action="store_true")
     q.add_argument("--alternatives", type=int, default=16)
     q = command("semantics", ["geometry", "model"])
     q.add_argument("--mask-appearance", action="store_true")
@@ -2146,6 +2219,15 @@ def main(argv=None):
     q.add_argument("--native", type=Path)
     q.add_argument("--groups", type=int, default=64)
     q = command("plan", ["rgbd", "ply", "vlm-model", "project-root", "output-root"])
+    q.add_argument("--preset", choices=("farm-v2",))
+    q.add_argument("--worker-mode", choices=("persistent", "process"), default="process")
+    q.add_argument("--worker-read-root", type=Path, action="append", default=[])
+    q.add_argument("--worker-jit-cache", type=Path)
+    q.add_argument("--main-image", default="scene_graph:farm-v11-universal-final")
+    q.add_argument("--geometry-image", default="farm-prep:portability-v2")
+    q.add_argument("--detector-path", type=Path)
+    q.add_argument("--emit-debug-visuals", action="store_true")
+    q.add_argument("--detector-batch", type=int, choices=range(1, 9), default=1)
     q.add_argument("--exclude-capture-ids", nargs="*", default=[],
                    help="Exclude complete physical captures before vocabulary/discovery and confirmation")
     q.add_argument("--native-config", type=Path,
@@ -2165,9 +2247,11 @@ def main(argv=None):
     q.add_argument('--reuse-run-caches', action='store_true',
                    help='Reuse full large-file hashes and exact text PE within this run')
     q.add_argument('--incremental-confirmation', action='store_true')
+    q.add_argument("--dinov3", type=Path)
+    q.add_argument("--foreground-depth-mode", action="store_true")
     q.add_argument("--detector", choices=("sam3", "yoloe"), default="sam3")
     q.add_argument(
-        "--camera-policy", choices=("legacy", "progressive"), default="legacy"
+        "--camera-policy", choices=("legacy", "progressive", "horizon"), default="legacy"
     )
     q.add_argument(
         "--retained-primary-plan",
@@ -2278,7 +2362,25 @@ def main(argv=None):
         "--label-refinement", action="store_true",
         help="Opt in to repeated low-score queries of existing named objects after catalog assembly",
     )
-    args = p.parse_args(argv)
+    # Resolve preset defaults before the final parse so explicit CLI budgets win.
+    options = p.parse_args(argv)
+    if getattr(options, "preset", None) == "farm-v2":
+        models = options.yoloe_model_root or options.project_root.resolve().parents[1] / ".cache/models"
+        q.set_defaults(worker_mode="persistent", detector="yoloe", detector_resolution=1024,
+            detector_confidence=.25, detector_batch=4, mask_refiner="sam3", vocabulary_profile="v2",
+            yoloe_model_root=models, yoloe_checkpoint=models / "yoloe/yoloe-26x-seg.pt",
+            sam3_checkpoint=models / "sam3-tracker", dinov3=options.project_root / "models/dinov3-vits16",
+            initial_views=36, adaptive_views=24, semantic_groups=128, camera_policy="horizon",
+            foreground_depth_mode=True, depth_consistent_association=True, explore_uncovered=True,
+            vlm_backend="vllm", vlm_batch_size=8, compact_panels=True, mask_appearance=True,
+            reuse_run_caches=True, incremental_confirmation=True, prefetch_confirmation=True,
+            surface_candidate_pool="extended-native", surface_evidence_pool="source-conflicts",
+            surface_reobservation=True, source_core_confirmation=True, gpu_descriptor_matching=True,
+            catalog_identities=True, catalog_observations=True, crossview_identities=True,
+            label_refinement=True, region_semantics=True, clean_remote_support=True,
+            evidence_protected_cleanup=True, final_geometry=True)
+        options = p.parse_args(argv)
+    args = options
     if args.output.exists():
         raise ValueError("new output required")
     if args.phase == "inputs":

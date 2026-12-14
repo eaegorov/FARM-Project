@@ -20,7 +20,7 @@ from farm_runtime.obb_proposals import (
 )
 from farm_runtime.quality.mask_refinement import checked_file
 from farm_runtime.quality_baseline import describe_file, write_json
-from scripts.geometry.refine_farm_object_geometry import _fit_robust_obb
+from farm_runtime.robust_obb import _fit_robust_obb
 
 
 def support(nodes, clouds):

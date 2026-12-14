@@ -26,7 +26,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 
 from scene_graph.captioning.evidence import (
     DEFAULT_CROP_DETAIL_FLOOR_RATIO,
@@ -50,12 +49,7 @@ from scene_graph.captioning.label_contract import (
     normalize_open_noun,
     parse_open_vocabulary_label,
 )
-from scene_graph.map_update.mask_observations import resolve_object_mask_observations
-
-try:
-    from scene_graph.map_update.filtering import UNINFORMATIVE_YOLOE_LABELS
-except ImportError:
-    UNINFORMATIVE_YOLOE_LABELS = set()
+from scene_graph.yoloe_labels import UNINFORMATIVE_YOLOE_LABELS
 
 
 PROMPT = """The images are automatically selected observations associated with one
@@ -391,7 +385,7 @@ def hydrate_rows_from_state(rows: list[dict], state: dict) -> dict:
     """Attach canonical metric position/dimensions used by pose-aware crop selection."""
 
     values = state.get("object_id")
-    if isinstance(values, torch.Tensor):
+    if hasattr(values, "detach"):
         object_ids = np.asarray(values.detach().cpu()).reshape(-1)
     else:
         object_ids = np.asarray(values).reshape(-1)
@@ -399,9 +393,9 @@ def hydrate_rows_from_state(rows: list[dict], state: dict) -> dict:
     dimensions_value = state.get("object_box_dimensions_m")
     if centers_value is None:
         return {"matched_rows": 0, "position_rows": 0, "dimension_rows": 0}
-    if isinstance(centers_value, torch.Tensor):
+    if hasattr(centers_value, "detach"):
         centers_value = centers_value.detach().cpu().numpy()
-    if isinstance(dimensions_value, torch.Tensor):
+    if hasattr(dimensions_value, "detach"):
         dimensions_value = dimensions_value.detach().cpu().numpy()
     centers = np.asarray(centers_value, dtype=np.float64)
     dimensions = (
@@ -456,7 +450,7 @@ def select_preferred_observation_paths(
             "fallback_used": False,
         }
     values = state.get("object_id")
-    if isinstance(values, torch.Tensor):
+    if hasattr(values, "detach"):
         object_ids = [int(value) for value in values.detach().cpu().reshape(-1).tolist()]
     else:
         object_ids = [int(value) for value in np.asarray(values).reshape(-1).tolist()]
@@ -1958,6 +1952,8 @@ def main() -> None:
         }
         rows = [row for row in rows if int(row["id"]) in selected_ids]
     if args.scene_state:
+        import torch
+
         wrapper = torch.load(
             args.scene_state.expanduser().resolve(),
             map_location="cpu",
@@ -1979,6 +1975,8 @@ def main() -> None:
         rows = filter_active_rows(rows, state)
     if args.max_objects > 0:
         rows = rows[: args.max_objects]
+    from scene_graph.map_update.mask_observations import resolve_object_mask_observations
+
     mask_index = resolve_object_mask_observations(
         state,
         args.mask_dir.expanduser().resolve(),

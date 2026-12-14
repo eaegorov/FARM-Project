@@ -28,7 +28,7 @@ from farm_runtime.quality.surface_evidence import SurfaceInputs
 from farm_runtime.quality.registered_frames import extension_kwargs
 from farm_runtime.quality_baseline import describe_file, write_json
 from farm_runtime.surface_evidence import aggregate_timestamps, point_observation
-from scripts.geometry.refine_farm_object_geometry import _fit_robust_obb
+from farm_runtime.robust_obb import _fit_robust_obb
 
 
 def prepared_surface(name, points, mask, footprint, containers=()):

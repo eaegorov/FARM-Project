@@ -24,7 +24,6 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from scene_graph.captioning.evidence import (
     evidence_event_id as contract_evidence_event_id,
@@ -194,6 +193,8 @@ def _legacy_review_evidence(row: dict, object_id: int) -> list[dict]:
 
 
 def load_state(path: Path) -> dict:
+    import torch
+
     payload = torch.load(path.expanduser(), map_location="cpu", weights_only=False)
     state = payload.get("state", payload) if isinstance(payload, dict) else None
     if not isinstance(state, dict) or not isinstance(state.get("object_id"), torch.Tensor):
@@ -202,6 +203,8 @@ def load_state(path: Path) -> dict:
 
 
 def state_rows(state: dict) -> dict[int, dict]:
+    import torch
+
     ids = [int(value) for value in state["object_id"].detach().cpu().tolist()]
     active = state.get("active")
     active_values = active.detach().cpu().numpy().astype(bool) if isinstance(active, torch.Tensor) else np.ones(len(ids), bool)

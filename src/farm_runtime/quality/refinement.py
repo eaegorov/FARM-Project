@@ -686,7 +686,7 @@ def orient(args):
     )
 
 
-def scope_context_image(row, *, context_scale=None):
+def scope_context_image(row, *, context_scale=None, mark_target=True):
     """Locate the target on real source RGB, optionally bounding nearby context."""
     from farm_runtime.quality.mask_refinement import checked_file
 
@@ -708,11 +708,12 @@ def scope_context_image(row, *, context_scale=None):
         or row["turns"] not in range(4)
     ):
         raise ValueError("valid source crop and quarter turns required")
-    ImageDraw.Draw(context).rectangle(
-        (box[0], box[1], box[2] - 1, box[3] - 1),
-        outline="#ffd84d",
-        width=max(1, round(max(context.size) / 350)),
-    )
+    if mark_target:
+        ImageDraw.Draw(context).rectangle(
+            (box[0], box[1], box[2] - 1, box[3] - 1),
+            outline="#ffd84d",
+            width=max(1, round(max(context.size) / 350)),
+        )
     if context_scale is not None:
         # Bound context in original coordinates before the common upright rotation.
         # Clipping at image boundaries adds no padding or fabricated pixels.
@@ -748,7 +749,7 @@ def review_image(
             raise ValueError("baseline mask must match the RGB crop")
         photo = image.copy()
         yy, xx = np.where(mask)
-        if len(xx):
+        if len(xx) and not scope:
             ImageDraw.Draw(photo).rectangle(
                 (int(xx.min()), int(yy.min()), int(xx.max()), int(yy.max())),
                 outline="#ffd84d",
@@ -845,6 +846,7 @@ def vlm(args):
         APPEARANCE_PROMPT,
         MASKED_APPEARANCE_PROMPT,
         COMPACT_MASKED_APPEARANCE_PROMPT,
+        appearance_prompt,
         validate_appearance,
         validate_semantics,
         validate_review,
@@ -902,6 +904,11 @@ def vlm(args):
     groups = defaultdict(list)
     for row in proposals["observations"]:
         groups[row["object_id"]].append(row)
+    prompts = {}
+    if compact_panels and proposals.get("source_native_input"):
+        native = json.loads(checked_file(proposals["source_native_input"]).read_text())
+        prompts = {row["object_id"]: appearance_prompt(prompt, row.get("geometry"),
+                   scale_verified=native.get("scale_verified") is True) for row in native["objects"]}
     # Verify and prepare every selected image before loading the large VLM.
     prepared = []
     for object_id, observations in sorted(groups.items()):
@@ -923,7 +930,7 @@ def vlm(args):
                 mask_appearance=mask_appearance,
                 compact_panels=compact_panels,
                 context=(
-                    scope_context_image(row, context_scale=context_scale)
+                    scope_context_image(row, context_scale=context_scale, mark_target=not mask_appearance)
                     if contextual
                     else None
                 ),
@@ -947,11 +954,11 @@ def vlm(args):
         chunk = prepared[offset:offset + batch_size]
         torch.cuda.reset_peak_memory_stats()
         requests = [
-            dict(prompt=prompt, images=images, image_ids=[r['image_id'] for r in chosen])
-            for _, chosen, images, _ in chunk]
+            dict(prompt=prompts.get(oid, prompt), images=images, image_ids=[r['image_id'] for r in chosen])
+            for oid, chosen, images, _ in chunk]
         if batch_size == 1:
             request = requests[0]
-            responses = [model.ask(prompt, request['images'], request['image_ids'], validator,
+            responses = [model.ask(request['prompt'], request['images'], request['image_ids'], validator,
                                    max_new_tokens=max_tokens) if scope_input else
                          model.review(request['images'], request['image_ids'],
                                       semantic_only=args.semantic_only)]
@@ -960,7 +967,7 @@ def vlm(args):
         for request, (object_id, chosen, images, sheets), response in zip(requests, chunk, responses, strict=True):
             response = retry_invalid_answer(model, request, response, validator, max_new_tokens=max_tokens)
             result = dict(
-                object_id=object_id, **response, sheets=sheets,
+                object_id=object_id, **response, sheets=sheets, prompt=request['prompt'],
                 evidence_timestamps=[r["timestamp"] for r in chosen],
                 peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
             )

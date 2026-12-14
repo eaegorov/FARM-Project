@@ -7,6 +7,7 @@ physical ownership: an attached independent device must remain separate.
 from __future__ import annotations
 
 import argparse
+import os
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 import json
@@ -492,6 +493,19 @@ def main(argv=None):
     (args.output / "images").mkdir()
     (args.output / "prompt.txt").write_text(PROMPT)
     reviewer, pairs = None, []
+    batch = int(os.environ.get('FARM_VLM_BATCH_SIZE', '1'))
+    if not 1 <= batch <= 8:
+        raise ValueError('scope review batch must be in 1..8')
+    requests, pending = [], []
+
+    def flush():
+        if requests:
+            answers = reviewer.ask_many(requests, validate_response, max_new_tokens=650)
+            for record, answer in zip(pending, answers, strict=True):
+                record.update(answer)
+            requests.clear()
+            pending.clear()
+
     for candidate in candidates[: args.pair_budget]:
         whole, partial = candidate["whole_id"], candidate["partial_id"]
         references = {
@@ -542,13 +556,25 @@ def main(argv=None):
                     from farm_runtime.semantic_refinement import LocalObjectReviewer
 
                     reviewer = LocalObjectReviewer(args.model)
-                response = reviewer.ask(
-                    PROMPT, sheets, [0, 1, 2], validate_response, max_new_tokens=650
-                )
+                if batch > 1:
+                    requests.append(dict(prompt=PROMPT, images=sheets, image_ids=[0, 1, 2]))
+                    response = {}
+                else:
+                    response = reviewer.ask(
+                        PROMPT, sheets, [0, 1, 2], validate_response, max_new_tokens=650
+                    )
             responses.append(
                 dict(scope_order=list(order), sheets=descriptors, **response)
             )
+            if requests:
+                pending.append(responses[-1])
+                if len(requests) == batch:
+                    flush()
         pairs.append(dict(candidate=candidate, responses=responses))
+    flush()
+    for pair in pairs:
+        candidate, responses = pair["candidate"], pair["responses"]
+        whole, partial = candidate["whole_id"], candidate["partial_id"]
         print(
             json.dumps(
                 dict(

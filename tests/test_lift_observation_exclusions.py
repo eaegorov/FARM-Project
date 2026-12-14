@@ -331,3 +331,23 @@ def test_other_mask_negative_policy_rejects_unknown_values(tmp_path):
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError, match="other_mask_negative_policy"):
         load_config(path)
+
+
+def test_mask_cache_preserves_private_pixels_and_binds_content_and_shape(tmp_path, monkeypatch):
+    from farm_runtime.quality.native_observations import write_native_mask
+    from tools.farm_shaper_bridge.common import load_mask_pair
+
+    monkeypatch.setenv("FARM_PROCESS_GAUSSIAN_CACHE", "1")
+    path = tmp_path / "source.npz"
+    source = np.eye(15, dtype=bool)
+    write_native_mask(path, source, source.shape, 0)
+    raw, _, digest = load_mask_pair(path, source.shape)
+    raw[:] = False
+    np.testing.assert_array_equal(load_mask_pair(path, source.shape)[0], source)
+    with pytest.raises(ValueError, match="image_shape"):
+        load_mask_pair(path, (16, 15))
+    path.unlink()
+    write_native_mask(path, ~source, source.shape, 0)
+    current, _, updated = load_mask_pair(path, source.shape)
+    assert updated != digest
+    np.testing.assert_array_equal(current, ~source)

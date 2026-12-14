@@ -39,7 +39,8 @@
     "surface_voxel_m": 0.01,
     "depth_gate_policy": "not_behind",
     "rendered_recovery_budget": 4,
-    "surface_depth_policy": "valid"
+    "surface_depth_policy": "valid",
+    "foreground_depth_mode": true
   },
   "mask": {
     "erosion_pixels": 2,
@@ -111,7 +112,9 @@
   },
   "peeling": {
     "enabled": true,
-    "passes": 1,
-    "envelope_policy": "observed_surface"
+    "passes": 2,
+    "envelope_policy": "strong_core",
+    "view_policy": "angular_coverage",
+    "background_plane_guard": true
   }
 }

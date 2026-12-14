@@ -37,6 +37,15 @@ def contributor_sets(gradient, allowed, minimum_weight, agreement, *, include_vi
     call to keep the previous full gradient alive into the next frame.
     """
     import torch
+    from tools.farm_shaper_bridge.contributor_raster import PackedContributors
+    if isinstance(gradient, PackedContributors):
+        if minimum_weight <= 0:
+            raise ValueError('packed selection requires a positive visibility threshold')
+        visible, columns = contributor_sets(gradient.values, allowed[gradient.ids],
+            minimum_weight, agreement, include_visible=include_visible)
+        original = gradient.ids.cpu().numpy().astype(np.int32)
+        return (None if visible is None else np.sort(original[visible]),
+                [np.sort(original[c]) for c in columns])
     if (gradient.ndim != 2 or gradient.shape[1] % 2 != 1
             or allowed.shape != gradient.shape[:1] or allowed.dtype != torch.bool):
         raise ValueError('aligned contributor pairs, visible channel and boolean source eligibility required')
@@ -151,6 +160,8 @@ def main(argv=None):
             extra = {}
             if config['render'].get('contributor_backend', 'autograd') != 'autograd':
                 extra['backend'] = config['render']['contributor_backend']
+            if extra.get('backend') == 'direct' and config["build"]["minimum_positive_weight"] > 0:
+                extra['packed_rows'] = True
             gradient, alpha, err = lift.contributor_vjp(
                 gs, run, frame, weights, config["render"]["invariant_tolerance"], **extra)
             torch.cuda.synchronize()
@@ -192,7 +203,9 @@ def main(argv=None):
     V = matrix(vis, gs.count)
     save_npz(out / "core_gaussians.npz", C)
     save_npz(out / "mask_gaussians.npz", M)
-    save_npz(out / "visible_gaussians.npz", V)
+    # The per-camera visibility matrix is the largest run-local intermediate.
+    # Preserve the scipy sparse NPZ schema without deflating every source ID.
+    save_npz(out / "visible_gaussians.npz", V, compressed=False)
     shared = (C.astype(np.int32) @ M.astype(np.int32).T).toarray()
     observed = (C.astype(np.int32) @ V.astype(np.int32).T).toarray()
     totals = np.asarray(C.sum(axis=1)).ravel()

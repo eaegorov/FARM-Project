@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 
 _ENGINE = None
-ENGINE_OPTIONS = dict(dtype='bfloat16', max_model_len=4096,
+ENGINE_OPTIONS = dict(dtype='bfloat16', max_model_len=8192,
     kv_cache_memory_bytes=2**31, enforce_eager=True, enable_prefix_caching=True,
     limit_mm_per_prompt={'image': 3}, max_num_seqs=8,
     max_num_batched_tokens=4096, seed=0)

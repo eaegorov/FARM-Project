@@ -27,7 +27,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 
 from scripts.semantics.review_farm_object_crops import (
     choose_crops,
@@ -55,7 +54,6 @@ from scene_graph.captioning.physical_guard import (
     assess_physical_form,
     assess_physical_recovery,
 )
-from scene_graph.map_update.mask_observations import resolve_object_mask_observations
 
 
 FINAL_PROMPT = """You are the final blind object-captioning stage of a 3D scene
@@ -179,6 +177,8 @@ def category_related(first: object, second: object) -> float:
 
 
 def _load_state(path: Path) -> dict:
+    import torch
+
     payload = torch.load(path.expanduser(), map_location="cpu", weights_only=False)
     state = payload.get("state", payload) if isinstance(payload, dict) else None
     if not isinstance(state, dict) or not isinstance(state.get("object_id"), torch.Tensor):
@@ -187,6 +187,8 @@ def _load_state(path: Path) -> dict:
 
 
 def _state_rows(state: dict) -> dict[int, dict]:
+    import torch
+
     object_ids = [int(value) for value in state["object_id"].detach().cpu().tolist()]
     categories = list(state.get("object_category") or [])
     descriptions = list(state.get("object_caption") or [])
@@ -759,6 +761,8 @@ def main() -> int:
     payload = json.loads(args.candidate_review.read_text(encoding="utf-8"))
     rows = list(payload.get("objects") or [])
     mask_dir = args.mask_dir.expanduser().resolve()
+    from scene_graph.map_update.mask_observations import resolve_object_mask_observations
+
     mask_index = resolve_object_mask_observations(
         prior_state,
         mask_dir,

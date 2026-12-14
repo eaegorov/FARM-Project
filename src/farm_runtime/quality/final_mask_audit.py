@@ -201,7 +201,33 @@ def native_bindings(catalog, catalog_path):
     return checked_artifact(catalog["source_native_input"], catalog_path), None, None
 
 
-def render_final(catalog, catalog_path, bank, members, table, config_path, output, views_per_object):
+def projected_box(rgb, frame, box):
+    """Project the measured OBB onto the original camera grid for review."""
+    from itertools import product
+    from PIL import Image, ImageDraw
+
+    image = Image.fromarray(rgb)
+    draw = ImageDraw.Draw(image)
+    local = np.asarray(list(product((-0.5, 0.5), repeat=3))) * box["dimensions_m"]
+    world = local @ np.asarray(box["rotation_world_from_box"]).T + box["center_m"]
+    camera = (world - frame.T_world_cam[:3, 3]) @ frame.T_world_cam[:3, :3]
+    for i, point in enumerate(camera):
+        for bit in (1, 2, 4):
+            if i & bit:
+                continue
+            a, b = point.copy(), camera[i | bit].copy()
+            if max(a[2], b[2]) <= 0.001:
+                continue
+            if a[2] > b[2]:
+                a, b = b, a
+            if a[2] < 0.001:
+                a += (b - a) * ((0.001 - a[2]) / (b[2] - a[2]))
+            uv = np.array([a, b]) @ frame.K.T
+            draw.line((uv[:, :2] / uv[:, 2:] - 0.5).ravel().tolist(), fill="#28f29d", width=2)
+    return np.asarray(image)
+
+
+def render_final(catalog, catalog_path, bank, members, table, config_path, output, views_per_object, *, heldout=False, heldout_images=None):
     """Final-bank masks in scene context and isolated SH0 Gaussian appearance."""
     from PIL import Image, ImageDraw
     import torch
@@ -218,6 +244,7 @@ def render_final(catalog, catalog_path, bank, members, table, config_path, outpu
         raise ValueError("final bank and saved observations bind different source geometry")
     config, _ = lift.load_config(config_path)
     threshold = config["heldout"]["alpha_threshold"]
+    boxes = {o["object_id"]: o.get("observed_obb") for o in catalog["objects"]}
     jobs, skipped = select_render_jobs(catalog, run, members, views_per_object)
     evidence = []
     gaussians = lift.load_gaussians(table, run.meters_per_scene_unit)
@@ -256,13 +283,14 @@ def render_final(catalog, catalog_path, bank, members, table, config_path, outpu
                     if mask is not None:
                         panel[mask] = (panel[mask] * .5 + np.asarray(color) * .5).astype(np.uint8)
                     panels.append(panel)
-                panels.append(isolated_rgb)
-                sheet = Image.new("RGB", (2000, 600), "#111827")
+                panels.extend((isolated_rgb, projected_box(rgb, frame, boxes[oid])))
+                sheet = Image.new("RGB", (2500, 600), "#111827")
                 draw = ImageDraw.Draw(sheet)
                 draw.text((8, 8), f"Final object {oid} | BUILD consistency only | {frame.source_image}", fill="white")
-                for number, (pixels, label) in enumerate(zip(panels, ("Source RGB", "Saved 2D proposal union", "Exact final bank: visible 3D mask", "Isolated final Gaussians (SH0)"))):
+                for number, (pixels, label) in enumerate(zip(panels, ("Source RGB", "Saved 2D proposal union", "Exact final bank: visible 3D mask", "Isolated final Gaussians (SH0)", "Observed OBB / full view"))):
                     x0, y0, x1, y1 = crop
-                    tile = Image.fromarray(rotate_image(pixels[y0:y1, x0:x1], frames[image_id]["applied_quarter_turns"]))
+                    region = pixels if number == 4 else pixels[y0:y1, x0:x1]
+                    tile = Image.fromarray(rotate_image(region, frames[image_id]["applied_quarter_turns"]))
                     tile.thumbnail((500, 550))
                     draw.text((number * 500 + 8, 28), label, fill="white")
                     sheet.paste(tile, (number * 500, 48))
@@ -280,7 +308,11 @@ def render_final(catalog, catalog_path, bank, members, table, config_path, outpu
                     image=describe_file(path)))
                 del isolated, isolated_alpha, isolated_rgb, subset, colors, selected, view, intrinsic
     evidence.sort(key=lambda row: (row["object_id"], row["image_id"]))
-    return dict(source_native_input=describe_file(input_path), source_native_output=native_output,
+    review = {}
+    if heldout:
+        from farm_runtime.quality.heldout_review import render_holdout
+        review["capture_holdout"] = render_holdout(run, native, catalog, members, gaussians, threshold, output, heldout_images)
+    return dict(**review, source_native_input=describe_file(input_path), source_native_output=native_output,
                 config=describe_file(config_path),
                 scope="BUILD consistency against saved model observations; not independent semantic/mask accuracy",
                 alpha_threshold=threshold, isolated_color="SH0 display only; source covariance/opacity retained",
@@ -289,7 +321,7 @@ def render_final(catalog, catalog_path, bank, members, table, config_path, outpu
                 unique_cameras=len(jobs), heldout_evaluation=False)
 
 
-def export(catalog_path, output, *, render=False, config_path=None, views_per_object=2):
+def export(catalog_path, output, *, render=False, config_path=None, views_per_object=2, heldout=False, heldout_images=None):
     from tools.farm_shaper_bridge.common import open_graphdeco_ply
 
     started = time.monotonic()
@@ -301,6 +333,10 @@ def export(catalog_path, output, *, render=False, config_path=None, views_per_ob
         raise ValueError("new final-mask audit output required")
     if type(views_per_object) is not int or not 1 <= views_per_object <= 2:
         raise ValueError("one or two physical timestamps per object required")
+    if heldout_images and not heldout:
+        raise ValueError("held-out images require --heldout")
+    if heldout and not render:
+        raise ValueError("held-out review requires rendering")
     if render and config_path is None:
         raise ValueError("rendering requires the registered native config")
     if catalog_path.stat().st_size > MAX_CATALOG_BYTES:
@@ -333,8 +369,10 @@ def export(catalog_path, output, *, render=False, config_path=None, views_per_ob
     try:
         if render:
             visuals = output / "visuals"; visuals.mkdir()
+            options = dict(heldout=True, heldout_images=heldout_images) if heldout else {}
             result["final_render"] = render_final(catalog, catalog_path, bank, members, table,
-                                                   Path(config_path).resolve(), visuals, views_per_object)
+                                                   Path(config_path).resolve(), visuals, views_per_object, **options)
+            result['capture_holdout_opened'] = heldout
         if describe_file(catalog_path) != catalog_ref or describe_file(bank_path) != result["native_mask_bank"]:
             raise ValueError("final catalog or mask bank changed while auditing")
         after = source_path.stat()
@@ -352,12 +390,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--heldout-images", type=Path, help="Pre-registered pinhole photos for excluded captures")
+    parser.add_argument("--heldout", action="store_true")
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--views-per-object", type=int, default=2)
     args = parser.parse_args(argv)
     result = export(args.catalog, args.output, render=args.render, config_path=args.config,
-                    views_per_object=args.views_per_object)
+                    views_per_object=args.views_per_object, heldout=args.heldout, heldout_images=args.heldout_images)
     print(json.dumps({key: result[key] for key in ("schema", "passed", "records", "nonempty", "memberships", "seconds")}))
     return 0
 

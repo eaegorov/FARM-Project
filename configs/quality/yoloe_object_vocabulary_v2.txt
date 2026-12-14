@@ -216,6 +216,18 @@ traffic barrier
 bollard
 parking meter
 charging station
+kiosk
+playground
+gazebo
+street sign
+road sign
+signboard
+lamp post
+park bench
+trash bin
+staircase
+tripod
+handcart
 playground slide
 swing
 seesaw

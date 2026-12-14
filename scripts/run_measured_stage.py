@@ -126,6 +126,8 @@ def main() -> int:
     with log.open("wb") as stream:
         process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
         while process.poll() is None:
+            # A short command can exit while nvidia-smi is starting.
+            peak_rss = max(peak_rss, _rss_kib(process.pid))
             gpu = _gpu_used_mib()
             if gpu is not None:
                 peak_gpu = gpu if peak_gpu is None else max(peak_gpu, gpu)
@@ -138,7 +140,6 @@ def main() -> int:
                     else max(peak_process_gpu, process_gpu)
                 )
                 process_gpu_samples += 1
-            peak_rss = max(peak_rss, _rss_kib(process.pid))
             samples += 1
             time.sleep(float(args.poll_seconds))
         returncode = int(process.wait())

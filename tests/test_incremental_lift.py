@@ -198,3 +198,25 @@ def test_alias_cannot_erase_old_negative_before_incremental_claims(tmp_path, mon
     monkeypatch.setattr(native_observations, 'load_evidence', lambda *a, **k: pytest.fail('must reject before erasing source history'))
     with pytest.raises(ValueError, match='old-capture aliases'):
         measure_with_previous(path, None, None, new['split'], new, {}, {}, 'exclusions_on')
+
+
+def test_replacement_is_local_only_with_independent_votes_and_fixed_sources():
+    from farm_runtime.quality.incremental_lift import replacement_ids
+
+    old = dict(source_ply='sha', frames=['A', 'B'], split={'heldout_timestamps': ['B']},
+               objects=[dict(object_id=i, masks=[dict(image_id=0, sha256='base')], center=[0, 0, 0])
+                        for i in [3, 5]])
+    new = deepcopy(old)
+    new['objects'][1]['masks'][0]['sha256'] = 'updated'
+    policy = dict(other_mask_negative_policy='background', positive_depth_policy='valid',
+                  negative_depth_policy='valid')
+    assert replacement_ids(old, new, policy) == {5}
+    for key, value in [('other_mask_negative_policy', 'exclude'), ('negative_depth_policy', 'stable')]:
+        with pytest.raises(ValueError, match='independent'):
+            replacement_ids(old, new, {**policy, key: value})
+    for key in ['source_ply', 'frames', 'split']:
+        with pytest.raises(ValueError, match='shared inputs'):
+            replacement_ids(old, {**new, key: None}, policy)
+    new['objects'][0]['center'][0] = 1
+    with pytest.raises(ValueError, match='geometry'):
+        replacement_ids(old, new, policy)

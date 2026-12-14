@@ -168,3 +168,51 @@ def measure_with_previous(path, gaussians, run, split, manifest, evidence, confi
         config, old_run, old_split, old_evidence)
     return rows, timing, dict(audit, reused=True, remeasured_old_capture_object_ids=[],
                              source_native=describe_file(path))
+
+
+def replacement_ids(previous, current, policy):
+    """Object-local background and equal depth policies make votes independent."""
+    if (policy.get('other_mask_negative_policy') != 'background'
+            or policy.get('positive_depth_policy', 'stable') != policy.get('negative_depth_policy', 'stable')):
+        raise ValueError('replacement requires object-independent pixel weights')
+    def shared(doc):
+        return {k: v for k, v in doc.items() if k not in ('objects', 'label_refinement')}
+
+    if shared(previous) != shared(current):
+        raise ValueError('mask replacement changed shared inputs or capture split')
+    changed = set()
+    for old, new in zip(previous['objects'], current['objects'], strict=True):
+        if {**old, 'masks': new['masks']} != new:
+            raise ValueError('mask replacement changed object identity or geometry')
+        if old['masks'] != new['masks']:
+            changed.add(old['object_id'])
+    return changed
+
+
+def measure_replacements(path, gaussians, run, split, manifest, config):
+    """Reuse only pre-ownership source votes. Resolve all conflicts and peel again."""
+    from farm_runtime.quality.native_observations import load_prepared, load_evidence
+
+    native = json.loads(path.read_text())
+    old_input = checked_file(native['input'])
+    old_run, _, previous = load_prepared(old_input)
+    changed = replacement_ids(previous, manifest, config['mask'])
+    reports = [json.loads(checked_file(r).read_text()) for r in native['reports']]
+    report, = [r for r in reports if r['mode'] == 'exclusions_on']
+    original, _, _ = load_evidence(report['evidence'], old_run, previous, config,
+        source_input=describe_file(old_input), for_confirmation=True)
+    subset = replace(run, objects=tuple(obj for obj in run.objects if obj.object_id in changed))
+    measured, candidates = lift.build_candidates(subset, gaussians, split, config)
+    rows, timings = lift.accumulate_build_evidence(gaussians, subset, split, measured, config)
+    searches = {row['object_id']: row for row in report['candidates']}
+    searches.update({row['object_id']: row for row in candidates})
+    evidence = {}
+    for obj in run.objects:
+        oid = obj.object_id
+        evidence[oid] = measured[oid] if oid in changed else replace(original[oid], obj=obj)
+        if searches[oid]['candidate_gaussians'] != len(evidence[oid].indices):
+            raise ValueError('candidate audit differs from source measurement')
+    audit = dict(reused=True, source_native=describe_file(path),
+                 reused_object_ids=sorted(set(evidence) - changed),
+                 remeasured_old_capture_object_ids=sorted(changed))
+    return evidence, [searches[oid] for oid in evidence], rows, timings, audit

@@ -7,6 +7,7 @@ changes occur here. Outputs are proposals with soft mask logits, never gold.
 from __future__ import annotations
 
 import argparse
+import os
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
@@ -399,14 +400,18 @@ def infer(
         canvas = Image.new("RGB", (1600, 5 * 330 + 50), "#111827")
         draw = ImageDraw.Draw(canvas)
         draw.text((12, 12), variant["name"] + " / proposal masks / no GT", fill="white")
-        for index, name in enumerate(variant["views"]):
+        batch_size = int(os.environ.get("FARM_DETECTOR_BATCH", "1"))
+        if not 1 <= batch_size <= 8:
+            raise ValueError("detector batch must be in 1..8")
+        debug = os.environ.get("FARM_EMIT_DEBUG_VISUALS", "1") == "1"
+
+        def prepare(name):
             row = plan["sources"][name]
             with Image.open(row["source_image"]["path"]) as image:
                 rgb = np.asarray(image.convert("RGB"))
             h, w = rgb.shape[:2]
             if [h, w] != row["shape_hw"]:
                 raise ValueError("source dimensions changed")
-            decoded_pixels += h * w
             orientation = upright_quarter_turns(
                 np.asarray(row["camera_from_world_rotation"]), world_up
             )
@@ -424,21 +429,34 @@ def infer(
                     (round(rw * scale), round(rh * scale)), Image.Resampling.BILINEAR
                 )
             )
-            model_pixels += size * size  # padded YOLO tensor, batch=1
-            pred = predict_call(
-                source=Image.fromarray(small),
-                imgsz=size,
-                conf=confidence,
-                iou=0.5,
-                agnostic_nms=True,
-                max_det=200,
-                device=0,
-                retina_masks=True,
-                verbose=False,
-                save=False,
-                predictor=predictor,
-                **extra_options,
-            )[0]
+            return row, h, w, orientation, turns, small
+
+        def predict_rows():
+            names = variant["views"]
+            for start in range(0, len(names), batch_size):
+                inputs = [prepare(name) for name in names[start:start + batch_size]]
+                # Native rect padding depends on input aspect. Never let a mixed
+                # batch silently change a frame's letterbox transform.
+                groups = defaultdict(list)
+                for index, item in enumerate(inputs):
+                    groups[item[-1].shape].append(index)
+                predictions = {}
+                for indices in groups.values():
+                    photos = [Image.fromarray(inputs[i][-1]) for i in indices]
+                    values = predict_call(
+                        source=photos if len(photos) > 1 else photos[0],
+                        imgsz=variant["resolution"], conf=confidence, iou=0.5,
+                        agnostic_nms=True, max_det=200, device=0, retina_masks=True,
+                        verbose=False, save=False, predictor=predictor, **extra_options,
+                    )
+                    predictions.update(zip(indices, values, strict=True))
+                for i, item in enumerate(inputs):
+                    yield start + i, item, predictions.pop(i)
+
+        for index, (row, h, w, orientation, turns, small), pred in predict_rows():
+            name = variant["views"][index]
+            decoded_pixels += h * w
+            model_pixels += variant["resolution"] ** 2
             masks = pred.farm_mask_logits
             refinement_audit = None
             if refiner is not None and masks is not None:
@@ -495,17 +513,18 @@ def infer(
                         "positive_grid_pixels": len(xs),
                     }
                 )
-                colour = np.array(
-                    [
-                        (j * 67 + 71) % 220 + 20,
-                        (j * 113 + 47) % 220 + 20,
-                        (j * 31 + 89) % 220 + 20,
-                    ]
-                )
-                mask = logits > 0
-                overlay[mask] = np.clip(
-                    overlay[mask] * 0.55 + colour * 0.45, 0, 255
-                ).astype(np.uint8)
+                if debug and index < 20:
+                    colour = np.array(
+                        [
+                            (j * 67 + 71) % 220 + 20,
+                            (j * 113 + 47) % 220 + 20,
+                            (j * 31 + 89) % 220 + 20,
+                        ]
+                    )
+                    mask = logits > 0
+                    overlay[mask] = np.clip(
+                        overlay[mask] * 0.55 + colour * 0.45, 0, 255
+                    ).astype(np.uint8)
             mask_path = dest / "masks" / (Path(name).stem + ".npz")
             np.savez_compressed(mask_path, **arrays)
             observations.append(
@@ -522,7 +541,7 @@ def infer(
                        if refinement_audit is not None else {}),
                 }
             )
-            if index < 20:
+            if debug and index < 20:
                 tile = Image.fromarray(overlay).resize(
                     (390, 290), Image.Resampling.BILINEAR
                 )
@@ -584,7 +603,8 @@ def infer(
                     role="person-only exclusion proposals from this detector; worn parts not merged",
                 ),
             )
-        canvas.save(dest / "overview.jpg", quality=90)
+        if debug:
+            canvas.save(dest / "overview.jpg", quality=90)
         results.append({k: v for k, v in summary.items() if k != "observations"})
     if (describe_file(Path(__file__)) != _INFERENCE_CODE
             or describe_file(vocabulary) != vocabulary_descriptor):
@@ -622,8 +642,9 @@ def primary_profile(args):
     from farm_runtime.quality.mask_refinement import checked_file
 
     source = json.loads(args.plan.read_text())
-    if source.get("test_opened") is not False or not 1 <= args.views <= 24:
-        raise ValueError("development plan and 1..24 primary views required")
+    maximum = 48 if getattr(args, "camera_policy", "legacy") == "horizon" else 24
+    if source.get("test_opened") is not False or not 1 <= args.views <= maximum:
+        raise ValueError(f"development plan and 1..{maximum} primary views required")
     if not 0 < args.confidence < 1:
         raise ValueError("confidence must be in (0,1)")
     up = np.asarray(args.world_up, float)
@@ -645,11 +666,11 @@ def primary_profile(args):
     from farm_runtime.quality.sam2_mask_decoder import refiner_checkpoint
     local_refiner = refiner_checkpoint(mask_refiner, sam2_checkpoint, sam3_checkpoint)
     retained_path = getattr(args, "retained_plan", None)
-    if camera_policy not in {"legacy", "progressive"}:
+    if camera_policy not in {"legacy", "progressive", "horizon"}:
         raise ValueError("unknown primary camera policy")
-    if retained_path and camera_policy != "progressive":
+    if retained_path and camera_policy == "legacy":
         raise ValueError("retained observations require progressive camera selection")
-    if camera_policy == "progressive":
+    if camera_policy != "legacy":
         from farm_runtime.quality.discovery_coverage import progressive_views
 
         if "frames" not in source:
@@ -666,7 +687,8 @@ def primary_profile(args):
             retained_views(source, frames, retained_path) if retained_path else []
         )
         selected = progressive_views(
-            {n: frames[n] for n in names}, args.views, retained=retained
+            {n: frames[n] for n in names}, args.views, retained=retained,
+            world_up=up if camera_policy == "horizon" else None
         )
     else:
         selected = (
@@ -836,7 +858,7 @@ def main(argv=None):
     )
     p.add_argument("--views", type=int, default=12)
     p.add_argument(
-        "--camera-policy", choices=("legacy", "progressive"), default="legacy"
+        "--camera-policy", choices=("legacy", "progressive", "horizon"), default="legacy"
     )
     p.add_argument(
         "--retained-plan",

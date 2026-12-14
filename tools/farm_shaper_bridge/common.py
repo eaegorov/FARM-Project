@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import colorsys
 import hashlib
+from functools import lru_cache
 import json
 import math
 import os
@@ -982,12 +983,31 @@ def load_observation_exclusion(run: RunData, frame: Frame) -> tuple[np.ndarray |
 
 def load_mask_pair(path: Path, expected_shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, str]:
     digest = sha256_file(path)
+    # Cache only validated, cropped bits. Full images are private, mutable
+    # copies even when several objects refer to the same observation.
+    loader = (_cached_mask_bits if os.environ.get("FARM_PROCESS_GAUSSIAN_CACHE") == "1"
+              else _read_mask_bits)
+    raw, inlier = loader(path, tuple(expected_shape), digest)
+
+    def expand(crop):
+        x0, y0, x1, y1, packed = crop
+        full = np.zeros(expected_shape, dtype=bool)
+        count = (y1 - y0) * (x1 - x0)
+        full[y0:y1, x0:x1] = np.unpackbits(
+            packed, count=count, bitorder="little"
+        ).reshape(y1 - y0, x1 - x0)
+        return full
+
+    return expand(raw), expand(inlier), digest
+
+
+def _read_mask_bits(path, expected_shape, digest):
     with np.load(path, allow_pickle=False) as archive:
         image_shape = tuple(int(value) for value in np.asarray(archive["image_shape"]).reshape(2))
         if image_shape != tuple(expected_shape):
             raise ValueError(f"mask image_shape {image_shape} != frame depth_size {expected_shape}")
 
-        def decode(kind: str) -> np.ndarray:
+        def decode(kind: str):
             selected = kind if f"{kind}_bits" in archive.files else "raw"
             shape = tuple(int(value) for value in np.asarray(archive[f"{selected}_shape"]).reshape(2))
             bbox = np.asarray(archive[f"{selected}_bbox_xyxy"], dtype=np.int64).reshape(4)
@@ -997,17 +1017,15 @@ def load_mask_pair(path: Path, expected_shape: tuple[int, int]) -> tuple[np.ndar
             if x0 < 0 or y0 < 0 or x1 > image_shape[1] or y1 > image_shape[0] or x1 <= x0 or y1 <= y0:
                 raise ValueError(f"{selected} mask bbox outside image in {path}")
             bits = np.asarray(archive[f"{selected}_bits"], dtype=np.uint8)
-            flat = np.unpackbits(bits, bitorder="little")
             needed = shape[0] * shape[1]
-            if flat.size < needed:
+            if bits.size * 8 < needed:
                 raise ValueError(f"{selected} mask bitstream truncated in {path}")
-            local = flat[:needed].reshape(shape).astype(bool)
-            full = np.zeros(image_shape, dtype=bool)
-            full[y0:y1, x0:x1] = local
-            return full
-        raw = decode("raw")
-        inlier = decode("inlier")
-    return raw, inlier, digest
+            bits.setflags(write=False)
+            return x0, y0, x1, y1, bits
+        return decode("raw"), decode("inlier")
+
+
+_cached_mask_bits = lru_cache(maxsize=512)(_read_mask_bits)
 
 
 def run_ply_preflight_spec(run: RunData) -> Mapping[str, Any]:

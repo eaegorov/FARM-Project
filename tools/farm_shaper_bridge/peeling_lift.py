@@ -19,6 +19,17 @@ from scipy.spatial import ConvexHull, QhullError
 from tools.farm_shaper_bridge.common import UNKNOWN_ID, project_metric
 
 
+def connected_core_indices(points, radii):
+    """Use one frozen component for peeling and later source corroboration."""
+    if len(points) > 16:
+        from farm_runtime.surface_evidence import connected_surfaces
+        radius = 3 * np.median(radii)
+        if radius > 0:
+            _, labels = connected_surfaces(points, np.full(len(points), radius))
+            return np.flatnonzero(labels == np.bincount(labels).argmax())
+    return np.arange(len(points))
+
+
 def frozen_hull(core):
     core = np.asarray(core, np.float64)
     if core.ndim != 2 or core.shape[1] != 3 or not np.isfinite(core).all():
@@ -68,7 +79,7 @@ def independent_support(points, positive, timestamps, centres, *, metric_scale_v
 
 
 def unknown_hull_candidates(points, owner, core, blocked_indices, *, envelope_points=None,
-                            spatial_index=None):
+                            spatial_index=None, prefilter=False):
     """Unknown does not mean safe: unresolved strong conflicts stay blocked."""
     points, owner = np.asarray(points), np.asarray(owner)
     blocked = np.asarray(blocked_indices)
@@ -94,6 +105,18 @@ def unknown_hull_candidates(points, owner, core, blocked_indices, *, envelope_po
         pool = pool[owner[pool] == UNKNOWN_ID]
         broad = pool[np.all((points[pool] >= lo) & (points[pool] <= hi), axis=1)]
     broad = np.setdiff1d(broad, blocked, assume_unique=False)
+    if len(broad) > 65536 and prefilter:
+        inside = np.concatenate([
+            chunk[inside_hull(points[chunk], planes)]
+            for chunk in np.array_split(broad, (len(broad) + 8191) // 8192)
+        ])
+        if len(inside) > 65536:
+            # Prioritize the layer nearest measured evidence. Break ties by
+            # original row, then restore CSR order before accumulating votes.
+            from scipy.spatial import cKDTree
+            distances = cKDTree(core).query(points[inside])[0]
+            inside = np.sort(inside[np.lexsort((inside, distances))[:65536]])
+        return inside, 'frozen_hull'
     if len(broad) > 65536:
         return np.zeros(0, np.int64), 'candidate_budget_exceeded'
     return broad[inside_hull(points[broad], planes)], 'frozen_hull'
@@ -176,6 +199,9 @@ def peel_object(gaussians, run, split, item, owner, config, *, blocked_indices, 
                      k: np.zeros(0, np.uint16 if k.endswith('timestamps') else np.float32)
                      for k in ('positive_weight', 'negative_weight', 'visible_weight',
                                'positive_timestamps', 'negative_timestamps')})
+    if envelope_policy == 'strong_core':
+        core = core[connected_core_indices(gaussians.means_m[core], gaussians.radius_m[core])]
+        report['connected_core_rows'] = len(core)
     core_points = gaussians.means_m[core]
     from tools.farm_shaper_bridge.core_geometry import certify_core_volume
     certificate = certify_core_volume(core_points, gaussians.radius_m[core])
@@ -218,15 +244,15 @@ def peel_object(gaussians, run, split, item, owner, config, *, blocked_indices, 
         if plane_guard:
             from tools.farm_shaper_bridge.background_planes import source_background_centres, observed_planes
             from tools.farm_shaper_bridge.common import load_mask_pair, resolve_mask_path
-            all_raw = raw.copy()
-            for other in run.objects:
-                if frame.physical_timestamp not in object_build.get(other.object_id, set()):
-                    continue
-                for obs in other.observations:
-                    if obs.image_id == frame.image_id and other.object_id != oid:
-                        child, _, _ = load_mask_pair(resolve_mask_path(run, obs), frame.depth_size)
-                        all_raw |= child
             if frame.image_id not in background_cache:
+                all_raw = raw.copy()
+                for other in run.objects:
+                    if frame.physical_timestamp not in object_build.get(other.object_id, set()):
+                        continue
+                    for obs in other.observations:
+                        if obs.image_id == frame.image_id and other.object_id != oid:
+                            child, _, _ = load_mask_pair(resolve_mask_path(run, obs), frame.depth_size)
+                            all_raw |= child
                 background_cache[frame.image_id] = source_background_centres(
                     gaussians, run, frame, known, all_raw, config)
             centres, count = background_cache[frame.image_id]
@@ -244,7 +270,7 @@ def peel_object(gaussians, run, split, item, owner, config, *, blocked_indices, 
     # bounds, but cannot exclude an already measured strong-core centre.
     envelope = np.concatenate([core_points, *surface_samples]) if surface_samples else None
     candidates, reason = unknown_hull_candidates(gaussians.means_m, owner, core_points,
-        blocked, envelope_points=envelope, spatial_index=lift.candidate_spatial_index(
+        blocked, envelope_points=envelope, prefilter=True, spatial_index=lift.candidate_spatial_index(
             gaussians, device=config['render'].get('candidate_device', 'cpu')))
     if reason != 'frozen_hull':
         return empty, dict(report, reason=reason)
@@ -302,10 +328,14 @@ def peel_object(gaussians, run, split, item, owner, config, *, blocked_indices, 
                 # 3D envelope and capture/parallax checks still bound growth;
                 # original per-pixel background depth continues to gate N.
                 extra['depth_policy'] = dict(config['candidate'], gate_positive=False)
+            if backend == 'direct':
+                extra['packed_rows'] = True
             rendered = lift.contributor_vjp(private, run, frame, weights,
                 float(config['render']['invariant_tolerance']), **extra)
             gradient, alpha, error = rendered[:3]
-            values = gradient[torch.as_tensor(candidates, device='cuda')].float().cpu().numpy()
+            rows = torch.as_tensor(candidates, device='cuda')
+            gathered = gradient.gather(rows) if backend == 'direct' else gradient[rows]
+            values = gathered.float().cpu().numpy()
             if use_bounds:
                 from tools.farm_shaper_bridge.depth_evidence import footprint_depth_gates
                 keep_p, keep_n = footprint_depth_gates(rendered[3], candidates,

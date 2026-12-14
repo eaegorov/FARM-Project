@@ -93,7 +93,7 @@ def connected_growth(ply, scale, ids, confidence, prior, rotation, policy):
 def frozen_source_models(context, item, accepted, config, ply, gs_loader, background_cache):
     from tools.farm_shaper_bridge import gaussian_lift as lift
     from tools.farm_shaper_bridge.core_geometry import certify_core_volume
-    from tools.farm_shaper_bridge.peeling_lift import frozen_hull, coverage_captures
+    from tools.farm_shaper_bridge.peeling_lift import frozen_hull, coverage_captures, connected_core_indices
     from tools.farm_shaper_bridge.lift_candidates import backproject_mask_surface
     from tools.farm_shaper_bridge.background_planes import source_background_centres, observed_planes
     _, run, manifest, _, _ = context
@@ -103,6 +103,10 @@ def frozen_source_models(context, item, accepted, config, ply, gs_loader, backgr
                         & (purity >= .85) & np.isin(item.indices, accepted)]
     points = np.column_stack([ply.data[k][core] for k in ('x', 'y', 'z')]).astype(np.float32) * run.meters_per_scene_unit
     radii = np.clip(np.exp(np.column_stack([ply.data[k][core] for k in ('scale_0', 'scale_1', 'scale_2')])).max(1) * run.meters_per_scene_unit, 0, 10)
+    policy = config['peeling']['envelope_policy']
+    if policy == 'strong_core':
+        keep = connected_core_indices(points, radii)
+        core, points, radii = core[keep], points[keep], radii[keep]
     certificate = certify_core_volume(points, radii)
     if not certificate['certified']:
         return None, dict(core_volume=certificate, reason='uncertified_original_core')
@@ -125,17 +129,18 @@ def frozen_source_models(context, item, accepted, config, ply, gs_loader, backgr
         selected = {o.object_id: [v for v in o.observations if v.image_id == iid]
                     for o in run.objects if frame.physical_timestamp in object_build.get(o.object_id, set())
                     and any(v.image_id == iid for v in o.observations)}
-        decoded, _, _, _ = lift._load_view_masks(run, frame, selected, config)
+        decoded, _, _, _ = lift._load_view_masks(run, frame, selected, config, compute_weights=False)
         raw = decoded[oid]['raw']
         depth = np.load(frame.depth_path)
         known = lift._valid_surface(depth, run)
         exclusion, _ = lift.load_observation_exclusion(run, frame)
         if exclusion is not None:
             known &= ~exclusion
-        sample, _, _ = backproject_mask_surface(raw & known, depth, frame.K, frame.T_world_cam,
-            stride=int(config['candidate']['surface_pixel_stride']),
-            depth_min=float(run.rgbd_config['depth_min_m']), depth_max=float(run.rgbd_config['depth_max_m']))
-        surface.append(sample)
+        if policy == 'observed_surface':
+            sample, _, _ = backproject_mask_surface(raw & known, depth, frame.K, frame.T_world_cam,
+                stride=int(config['candidate']['surface_pixel_stride']),
+                depth_min=float(run.rgbd_config['depth_min_m']), depth_max=float(run.rgbd_config['depth_max_m']))
+            surface.append(sample)
         if iid not in background_cache:
             union = np.logical_or.reduce([x['raw'] for x in decoded.values()])
             background_cache[iid] = source_background_centres(gs_loader(), run, frame, known, union, config)
@@ -144,7 +149,7 @@ def frozen_source_models(context, item, accepted, config, ply, gs_loader, backgr
         times.append(frame.physical_timestamp)
     envelope = frozen_hull(np.concatenate([points, *surface]))
     report = dict(core_volume=certificate, core_rows=len(core), original_view_ids=views,
-                  envelope='frozen_original_observed_surface', background_uncertainty=uncertainty,
+                  envelope=f'frozen_original_{policy}', background_uncertainty=uncertainty,
                   planes_per_view=[len(x) for x in models], reason='original_guards_reconstructed')
     return (envelope, models, times, uncertainty), report
 
@@ -171,7 +176,7 @@ def source_pixel_veto(gs, run, manifest, config, oid, ids, accepted):
         observations = {o.object_id: [v for v in o.observations if v.image_id == iid]
                         for o in run.objects if frame.physical_timestamp in object_build.get(o.object_id, set())
                         and any(v.image_id == iid for v in o.observations)}
-        decoded, _, _, _ = lift._load_view_masks(run, frame, observations, config)
+        decoded, _, _, _ = lift._load_view_masks(run, frame, observations, config, compute_weights=False)
         raw = decoded[oid]['raw']
         outside_guard = outside_euclidean_guard(raw, 3)
         u, v, z = project_metric(gs.means_m[ids], frame.T_world_cam, frame.K)
@@ -215,7 +220,7 @@ def extend_source_cores(original, extended, actual, support, config, ply):
     nd, run, manifest, nreport, b = extended
     policy = config.get('peeling', {})
     if not (policy.get('enabled') and policy.get('background_plane_guard')
-            and policy.get('envelope_policy') == 'observed_surface'
+            and policy.get('envelope_policy') in ('observed_surface', 'strong_core')
             and policy.get('view_policy') == 'angular_coverage'):
         raise ValueError('source-core confirmation requires the original certified peeling guards')
     # The feature cannot reinterpret arbitrary legacy evidence or relax provenance.

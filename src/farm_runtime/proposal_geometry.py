@@ -32,6 +32,8 @@ class GeometryPolicy:
     ambiguity_margin: float = 0.08
     partial_view_association: bool = False
     depth_consistent_proximity: bool = False
+    foreground_depth_mode: bool = False
+    min_visual_similarity: float = 0.80
 
 
 def mask_overlap(a, b):
@@ -93,6 +95,10 @@ def surface_points(
     valid_depth = stable_depth(depth, policy) if valid_depth is None else valid_depth
     eligible = binary_erosion(mask) & valid_depth & ~excluded
     yy, xx = np.where(eligible)
+    if policy.foreground_depth_mode:
+        from farm_runtime.depth_modes import foreground_samples
+        keep = foreground_samples(depth[yy, xx])
+        yy, xx = yy[keep], xx[keep]
     count = len(xx)
     if count > policy.max_points:
         chosen = np.linspace(0, count - 1, policy.max_points).round().astype(int)
@@ -192,7 +198,7 @@ def depth_proximity_radius(node, frames, policy):
 
 
 def compare_surfaces(a, b, frames, policy=GeometryPolicy()):
-    """Geometry-only pair evidence; no category or appearance similarity."""
+    """Strict geometry first, then independent partial observations with appearance."""
     pa, pb = a["points"], b["points"]
     if min(len(pa), len(pb)) < policy.min_points:
         return {"decision": "unknown", "reason": "insufficient_surface"}
@@ -314,9 +320,28 @@ def compare_surfaces(a, b, frames, policy=GeometryPolicy()):
             "partial_surface_agreement": effective_agreement,
             "partial_visible_sufficient": partial_enough,
         }
+    hybrid = False
+    if (not positive and not negative and "descriptor" in a and "descriptor" in b
+            and a.get("timestamp") != b.get("timestamp")
+            and not a.get("scope_containers") and not b.get("scope_containers")):
+        cosine = float(np.clip(np.dot(a["descriptor"], b["descriptor"]), -1, 1))
+        extra["visual_similarity"] = cosine
+        # A partial face can explain only one direction. Require actual
+        # reconstructed overlap, even for visually indistinguishable neighbors.
+        hybrid = (cosine >= policy.min_visual_similarity and any(
+            ok and d["mask_agreement"] >= policy.min_mask_agreement
+            and overlap >= policy.min_surface_agreement
+            for ok, d, overlap in zip(enough, directions, (ab, ba))
+        ))
+        positive = hybrid
     score_agreement = (
         effective_agreement if positive and not original_positive else [ab, ba]
     )
+    score = min(score_agreement) * min(d["mask_agreement"] for d in directions)
+    if hybrid:
+        # Keep strict geometric matches ahead of appearance-assisted matches.
+        score = (policy.min_surface_agreement * policy.min_mask_agreement
+                 * extra["visual_similarity"] * max(ab, ba))
     return {
         **extra,
         "decision": "separate" if negative else "match" if positive else "unknown",
@@ -327,7 +352,7 @@ def compare_surfaces(a, b, frames, policy=GeometryPolicy()):
                 (
                     "mutual_surface_support"
                     if original_positive
-                    else "partial_view_surface_support"
+                    else "visual_partial_support" if hybrid else "partial_view_surface_support"
                 )
                 if positive
                 else "partial_or_ambiguous_support"
@@ -336,7 +361,7 @@ def compare_surfaces(a, b, frames, policy=GeometryPolicy()):
         "surface_agreement": [ab, ba],
         "radius_m": radius,
         "directions": directions,
-        "score": min(score_agreement) * min(d["mask_agreement"] for d in directions),
+        "score": score,
     }
 
 
@@ -346,9 +371,6 @@ def associate(nodes, frames, policy=GeometryPolicy()):
     Distinct non-equivalent proposals in one image cannot become one identity.
     Nested proposals remain scope alternatives instead of merging assemblies.
     """
-    from scene_graph.map_update.union_find import find_object_correspondence
-    import torch
-
     for node in nodes:
         if policy.depth_consistent_proximity:
             node["_depth_proximity_radius_m"] = depth_proximity_radius(
@@ -441,14 +463,20 @@ def associate(nodes, frames, policy=GeometryPolicy()):
             and unique.get((j, nodes[i]["frame"])) == i
         ):
             accepted.append(edge)
-    _, roots = find_object_correspondence(
-        [torch.tensor([e["a"], e["b"]]) for e in accepted],
-        len(nodes),
-        cannot_link_pairs=blocked,
-    )
-    groups = {}
-    for index, root in enumerate(roots.tolist()):
-        groups.setdefault(root, []).append(index)
+    # The control plane only needs CPU components. Propagate every blocked
+    # pair through unions, including contradictions between non-root members.
+    roots = list(range(len(nodes)))
+    groups = {i: [i] for i in roots}
+    for edge in accepted:
+        a, b = sorted((roots[edge["a"]], roots[edge["b"]]))
+        if a == b or any((min(i, j), max(i, j)) in blocked
+                         for i in groups[a] for j in groups[b]):
+            continue
+        for i in groups.pop(b):
+            roots[i] = a
+            groups[a].append(i)
+    for indices in groups.values():
+        indices.sort()
     for edge in accepted:
         edge["component_merge_allowed"] = int(roots[edge["a"]]) == int(roots[edge["b"]])
     return list(groups.values()), {

@@ -40,7 +40,7 @@ def accept_native_layers(indices, verified_indices, counts):
     )
 
 
-def verify_layer_rows(item, native_bank, source, backfill, report, minimum_support):
+def verify_layer_rows(item, native_bank, source, backfill, report, minimum_support, *, envelope="observed_surface"):
     """Validate the same owned rows against full, unmodified source N evidence."""
     ids = item.indices
     if not len(ids):
@@ -50,7 +50,8 @@ def verify_layer_rows(item, native_bank, source, backfill, report, minimum_suppo
         or np.any(item.negative_timestamps != 0)
         or report.get("merged_rows") != len(ids)
         or report.get("core_volume", {}).get("certified") is not True
-        or report.get("envelope") != "observed_surface"
+        or envelope not in ("observed_surface", "strong_core")
+        or report.get("envelope") != envelope
         or report.get("view_policy") != "angular_coverage"
         or report.get("heldout_opened") is not False
         or report.get("background_plane_guard", {}).get("minimum_independent_captures") != 2
@@ -97,7 +98,7 @@ def load_native_layers(original, extended, config):
     if not (
         policy.get("enabled")
         and policy.get("passes") in (1, 2)
-        and policy.get("envelope_policy") == "observed_surface"
+        and policy.get("envelope_policy") in ("observed_surface", "strong_core")
         and policy.get("background_plane_guard") is True
         and policy.get("view_policy") == "angular_coverage"
     ):
@@ -148,7 +149,7 @@ def load_native_layers(original, extended, config):
             raise ValueError("native layer needs independent BUILD capture proof")
         ids = verify_layer_rows(
             item, bank, source.get(oid), backfill.get(oid), record,
-            int(config["build"]["minimum_gaussian_timestamps"]),
+            int(config["build"]["minimum_gaussian_timestamps"]), envelope=policy["envelope_policy"],
         )
         prior = old_source.get(oid)
         if prior is not None:

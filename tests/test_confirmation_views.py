@@ -44,6 +44,24 @@ def test_prior_bank_cannot_change_ownership_or_meaningful_evidence(field):
         preserve_current_evidence(a, b)
 
 
+def test_reused_confirmation_view_preserves_original_registration_cohort():
+    old = {
+        "left": {"frame_id": "01"}, "right": {"frame_id": "01"},
+        "anchor": {"frame_id": "02"}, "other": {"frame_id": "03"},
+    }
+    cameras = {
+        "left": dict(timestamp="01", family="left"),
+        "right": dict(timestamp="01", family="right"),
+        "new": dict(timestamp="04", family="forward"),
+        "paired": dict(timestamp="04", family="forward"),
+        "rear": dict(timestamp="04", family="back"),
+    }
+    reused = dict(name="left", **cameras["left"])
+    fresh = dict(name="new", **cameras["new"])
+    assert views.registration_cohort(reused, cameras, old) == ["left", "right"]
+    assert views.registration_cohort(fresh, cameras, old) == ["new", "paired"]
+
+
 def test_profile_preserves_prefix_and_confirmation_uses_refined_native(tmp_path):
     args = profile_args(tmp_path)
     args.label_refinement = True

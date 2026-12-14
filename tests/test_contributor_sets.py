@@ -27,3 +27,23 @@ def test_contributor_sets_preserve_every_index_at_thresholds_and_empty_columns(d
         assert a.dtype == np.int32
     assert contributor_sets(gradient, allowed, .012, .8, include_visible=False)[0] is None
     np.testing.assert_array_equal(gradient.cpu().numpy(), values)
+
+
+def test_packed_contributors_preserve_row_order_across_frustum_clipping():
+    from tools.farm_shaper_bridge.contributor_raster import PackedContributors
+
+    ids = torch.tensor([6, 2, 0, 7])
+    dense = torch.zeros((9, 3))
+    dense[ids] = torch.tensor([[1., 0, 1], [1., 0, 1], [0, 1, 1], [.2, .8, 1]])
+    packed = PackedContributors(dense[ids], ids, len(dense))
+    torch.testing.assert_close(packed.gather(torch.arange(9)), dense, rtol=0, atol=0)
+    allowed = torch.tensor([True, True, True, True, False, False, True, True, True])
+    for values in (dense, packed):
+        visible, columns = contributor_sets(values, allowed, .01, .8)
+        np.testing.assert_array_equal(visible, [0, 2, 6, 7])
+        np.testing.assert_array_equal(columns[0], [2, 6])
+        np.testing.assert_array_equal(columns[1], [0, 7])
+    empty = PackedContributors(dense[:0], ids[:0], len(dense))
+    assert not empty.gather(torch.arange(9)).any()
+    with pytest.raises(RuntimeError, match="unique"):
+        PackedContributors(dense[:2], torch.tensor([1, 1]), len(dense))

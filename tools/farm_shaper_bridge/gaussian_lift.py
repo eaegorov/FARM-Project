@@ -241,6 +241,8 @@ def _require_sections(config: Mapping[str, Any]) -> None:
     for key in ("obb_padding_m", "obb_padding_fraction", "depth_absolute_tolerance_m",
                 "depth_relative_tolerance", "radius_tolerance_multiplier"):
         finite("candidate", key, minimum=0)
+    if type(config["candidate"].get("foreground_depth_mode", False)) is not bool:
+        raise ValueError("candidate.foreground_depth_mode must be boolean")
     if config["candidate"].get("domain", "obb") not in ("obb", "obb_mask_surface"):
         raise ValueError("candidate.domain must be obb or obb_mask_surface")
     if config["candidate"].get("domain", "obb") == "obb_mask_surface":
@@ -465,14 +467,11 @@ def _load_gaussians_uncached(table, meters_per_scene_unit: float) -> GaussianSet
     import torch
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for exact contributor rendering")
-    means = np.column_stack((table.data["x"], table.data["y"], table.data["z"])).astype(np.float32)
-    log_scales = np.column_stack((
-        table.data["scale_0"], table.data["scale_1"], table.data["scale_2"]
-    )).astype(np.float32)
-    scales = np.exp(log_scales).astype(np.float32)
-    quats = np.column_stack((
-        table.data["rot_0"], table.data["rot_1"], table.data["rot_2"], table.data["rot_3"]
-    )).astype(np.float32)
+    from scripts.prepare_colmap_3dgs_rgbd import vertex_float_columns
+    means = vertex_float_columns(table.data, ("x", "y", "z"))
+    log_scales = vertex_float_columns(table.data, ("scale_0", "scale_1", "scale_2"))
+    scales = np.exp(log_scales)
+    quats = vertex_float_columns(table.data, ("rot_0", "rot_1", "rot_2", "rot_3"))
     quats /= np.maximum(np.linalg.norm(quats, axis=1, keepdims=True), 1e-8)
     opacity_logits = np.asarray(table.data["opacity"], dtype=np.float32)
     opacities = (1.0 / (1.0 + np.exp(-np.clip(opacity_logits, -30.0, 30.0)))).astype(np.float32)
@@ -602,12 +601,13 @@ def contributor_vjp(
     return_projection=False,
     backend="autograd",
     depth_policy=None,
+    packed_rows=False,
 ):
     if backend == "direct":
         from tools.farm_shaper_bridge.contributor_raster import contributor_sums
         return contributor_sums(gaussians, run, frame, pixel_weights, invariant_tolerance,
-            return_projection=return_projection, depth_policy=depth_policy)
-    if backend != "autograd" or depth_policy is not None:
+            return_projection=return_projection, depth_policy=depth_policy, packed_rows=packed_rows)
+    if backend != "autograd" or depth_policy is not None or packed_rows:
         raise ValueError("known contributor backend and compatible depth policy required")
     import torch
     from gsplat import rasterization
@@ -1379,7 +1379,8 @@ def mask_surface_candidates(run, obj, gaussians, split, config, *, spatial_index
     max_depth, max_spacing = 0., 0.
     for image_id, observations in sorted(grouped.items()):
         frame = run.frame(image_id)
-        decoded, surface_weight, audit, depth_audit = _load_view_masks(run, frame, {obj.object_id: observations}, config)
+        decoded, _, audit, depth_audit = _load_view_masks(
+            run, frame, {obj.object_id: observations}, config, False)
         depth = np.load(frame.depth_path, mmap_mode="r")
         surface = (_valid_surface(depth, run) if policy.get("surface_depth_policy", "stable") == "valid"
                    else _surface_interior(depth, run, config))
@@ -1390,12 +1391,27 @@ def mask_surface_candidates(run, obj, gaussians, split, config, *, spatial_index
         if excluded is not None:
             mask &= ~excluded
         points, far_depth, spacing = backproject_mask_surface(mask, depth, frame.K, frame.T_world_cam,
+            foreground_depth_mode=policy.get("foreground_depth_mode", False),
             stride=int(policy["surface_pixel_stride"]), depth_min=float(run.rgbd_config["depth_min_m"]),
             depth_max=float(run.rgbd_config["depth_max_m"]))
+        # A raw silhouette can see a distant wall through gaps even when the
+        # stable-depth proposal is clean. Only measured seeds near the frozen
+        # multi-view support may expand the search. No membership is inferred.
+        rejected = 0
+        if policy.get("foreground_depth_mode") and len(points):
+            padding = np.maximum(policy["obb_padding_m"], obj.dimensions_m * policy["obb_padding_fraction"])
+            local = (points - obj.center_m) @ obj.rotation
+            keep = np.all(np.abs(local) <= obj.dimensions_m * 0.5 + padding, axis=1)
+            rejected = int((~keep).sum())
+            points = points[keep]
+            z = (points - frame.T_world_cam[:3, 3]) @ frame.T_world_cam[:3, 2]
+            maximum = float(z.max()) if len(z) else 0.
+            spacing *= maximum / far_depth if far_depth else 0.
+            far_depth = maximum
         seeds.append(points)
         max_depth, max_spacing = max(max_depth, far_depth), max(max_spacing, spacing)
         sources.append({"image_id": image_id, "physical_timestamp": frame.physical_timestamp,
-                        "seed_points": len(points), "masks": audit, "depth": depth_audit})
+                        "seed_points": len(points), "remote_seeds_rejected": rejected, "masks": audit, "depth": depth_audit})
     seeds_array = np.concatenate(seeds) if seeds else np.empty((0, 3))
     tolerance = float(policy["depth_absolute_tolerance_m"]) + float(policy["depth_relative_tolerance"])*max_depth + max_spacing
     indices, audit = surface_candidate_indices(gaussians.means_m, gaussians.radius_m, gaussians.opacity_cpu,
@@ -1451,13 +1467,14 @@ def negative_mask_ring(raw, other, surface, ring_kernel, guard_pixels=0, *, doma
 def positive_mask_weights(raw, inlier, policy):
     """Keep every observed thin pixel weighted in the opt-in v2 policy."""
     if policy.get("positive_weight_policy", "eroded_inlier") == "distance_transform":
-        # Explicit outside zeros also handle masks touching the image boundary.
-        distance = cv2.distanceTransform(
-            np.pad(raw.astype(np.uint8), 1), cv2.DIST_L2, cv2.DIST_MASK_PRECISE
-        )[1:-1, 1:-1]
-        return np.where(raw, np.where(distance >= 2.0,
-                        float(policy["inlier_weight"]), float(policy["raw_interior_weight"])),
-                        0.0).astype(np.float32)
+        # At integer pixel centres, exactly the 3x3 neighbourhood has L2
+        # distance < 2. Count it with the same outside zeros. Every observed
+        # pixel (including a one-pixel wire) retains its original weight.
+        count = cv2.boxFilter(raw.astype(np.uint8), -1, (3, 3), normalize=False,
+                              borderType=cv2.BORDER_CONSTANT)
+        weights = raw.astype(np.float32) * np.float32(policy["raw_interior_weight"])
+        weights[count == 9] = policy["inlier_weight"]
+        return weights
     eroded = cv2.erode(raw.astype(np.uint8), np.ones((3, 3), np.uint8),
                        iterations=int(policy["erosion_pixels"])).astype(bool)
     positive = eroded.astype(np.float32) * float(policy["raw_interior_weight"])
@@ -1470,24 +1487,19 @@ def _load_view_masks(
     frame: Frame,
     observations_by_object: Mapping[int, Sequence[MaskObservation]],
     config: Mapping[str, Any],
-) -> tuple[dict[int, dict[str, Any]], np.ndarray, list[dict[str, Any]], dict[str, Any]]:
+    compute_weights: bool = True,
+) -> tuple[dict[int, dict[str, Any]], np.ndarray | None, list[dict[str, Any]], dict[str, Any]]:
     depth = np.load(frame.depth_path, mmap_mode="r")
     if depth.shape != frame.depth_size:
         raise ValueError(f"depth shape mismatch for image_id={frame.image_id}")
-    surface = _surface_interior(depth, run, config)
     excluded, exclusion_audit = load_observation_exclusion(run, frame)
-    if excluded is not None:
-        surface &= ~excluded
-    valid_surface = _valid_surface(depth, run)
-    if excluded is not None:
-        valid_surface &= ~excluded
-    # Rendered contribution remains defined at mixed-depth boundaries; source
-    # backprojection still uses stable depth in mask_surface_candidates.
-    foreground_surface = (valid_surface if config["mask"].get(
-        "positive_depth_policy", "stable") == "valid" else surface)
-    background_surface = (valid_surface if config["mask"].get(
-        "negative_depth_policy", "stable") == "valid" else surface)
-    visible_surface = background_surface.copy()
+    depth_audit = {
+        "path": (frame.depth_path.relative_to(run.run_dir).as_posix() if frame.depth_path.is_relative_to(run.run_dir) else frame.depth_path.as_posix()),
+        "bytes": frame.depth_path.stat().st_size,
+        "sha256": sha256_file(frame.depth_path),
+    }
+    if exclusion_audit is not None:
+        depth_audit["observation_exclusion"] = exclusion_audit
     decoded: dict[int, dict[str, Any]] = {}
     audit: list[dict[str, Any]] = []
     for object_id, observations in observations_by_object.items():
@@ -1511,6 +1523,22 @@ def _load_view_masks(
             "inlier_pixels": int(inlier.sum()),
             "masks": hashes,
         })
+    if not compute_weights:
+        return decoded, None, audit, depth_audit
+    valid_surface = _valid_surface(depth, run)
+    if excluded is not None:
+        valid_surface &= ~excluded
+    surface = valid_surface
+    if any(config["mask"].get(k, "stable") != "valid"
+           for k in ("positive_depth_policy", "negative_depth_policy")):
+        surface = _surface_interior(depth, run, config)
+        if excluded is not None:
+            surface &= ~excluded
+    foreground_surface = (valid_surface if config["mask"].get(
+        "positive_depth_policy", "stable") == "valid" else surface)
+    background_surface = (valid_surface if config["mask"].get(
+        "negative_depth_policy", "stable") == "valid" else surface)
+    visible_surface = background_surface.copy()
     all_raw = np.zeros(frame.depth_size, dtype=bool)
     for item in decoded.values():
         all_raw |= item["raw"]
@@ -1543,13 +1571,6 @@ def _load_view_masks(
             negative[:] = False
         item["positive_weight"] = positive * normalizer
         item["negative_weight"] = negative.astype(np.float32) * normalizer
-    depth_audit = {
-        "path": (frame.depth_path.relative_to(run.run_dir).as_posix() if frame.depth_path.is_relative_to(run.run_dir) else frame.depth_path.as_posix()),
-        "bytes": frame.depth_path.stat().st_size,
-        "sha256": sha256_file(frame.depth_path),
-    }
-    if exclusion_audit is not None:
-        depth_audit["observation_exclusion"] = exclusion_audit
     return decoded, visible_surface.astype(np.float32) * normalizer, audit, depth_audit
 
 
@@ -1686,6 +1707,8 @@ def accumulate_build_evidence(
                 backend = config['render'].get('contributor_backend', 'autograd')
                 if backend != 'autograd':
                     extra['backend'] = backend
+                if backend == 'direct':
+                    extra['packed_rows'] = True
                 if pixel_depth:
                     extra['depth_policy'] = config['candidate']
                 rendered_evidence = contributor_vjp(
@@ -1711,9 +1734,9 @@ def accumulate_build_evidence(
                     if not len(item.indices):
                         continue
                     index_gpu = torch.as_tensor(item.indices, dtype=torch.long, device="cuda")
-                    selected_tensor = gradient.index_select(0, index_gpu)[
-                        :, [2 * column, 2 * column + 1, channels - 1]
-                    ].float()
+                    gathered = (gradient.gather(index_gpu) if backend == 'direct'
+                                else gradient.index_select(0, index_gpu))
+                    selected_tensor = gathered[:, [2 * column, 2 * column + 1, channels - 1]].float()
                     if pixel_depth:
                         # Pixel-wise visibility already made the P/N depth
                         # decision. A centre-pixel veto would erase valid thin

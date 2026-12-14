@@ -36,8 +36,29 @@ def _extension():
                 verbose=False)
 
 
+class PackedContributors:
+    """Single-camera packed sums with an explicit inverse original-row map."""
+
+    def __init__(self, values, ids, count):
+        import torch
+        self.values, self.ids = values, ids
+        positions = torch.arange(len(ids), device=ids.device, dtype=torch.int32)
+        self.lookup = torch.full((count,), -1, device=ids.device, dtype=torch.int32)
+        self.lookup.index_copy_(0, ids, positions)
+        if not torch.equal(self.lookup.index_select(0, ids), positions):
+            raise RuntimeError("single projection must have unique source rows")
+
+    def gather(self, rows):
+        import torch
+        if not len(self.ids):
+            return self.values.new_zeros((len(rows), self.values.shape[1]))
+        local = self.lookup.index_select(0, rows)
+        # Rows clipped by the frustum have exactly zero contribution.
+        return torch.where((local >= 0)[:, None], self.values[local], 0.)
+
+
 def contributor_sums(gaussians, run, frame, pixel_weights, invariant_tolerance, *,
-                     depth_policy=None, return_projection=False):
+                     depth_policy=None, return_projection=False, packed_rows=False):
     import torch
     from gsplat import rasterization
     from tools.farm_shaper_bridge import gaussian_lift as lift
@@ -45,8 +66,10 @@ def contributor_sums(gaussians, run, frame, pixel_weights, invariant_tolerance, 
     weights = np.ascontiguousarray(pixel_weights, dtype=np.float32)
     view, intrinsic, h, w = lift.camera_tensors(run, frame)
     if (weights.ndim != 3 or weights.shape[:2] != (h, w)
-            or not 1 <= weights.shape[2] <= 32 or not np.isfinite(weights).all()
-            or np.any(weights < 0)):
+            or not 1 <= weights.shape[2] <= 32):
+        raise ValueError("finite nonnegative native-resolution pixel weights required")
+    device_weights = torch.as_tensor(weights, device="cuda")
+    if not bool((torch.isfinite(device_weights) & (device_weights >= 0)).all()):
         raise ValueError("finite nonnegative native-resolution pixel weights required")
     if depth_policy is not None and weights.shape[2] % 2 != 1:
         raise ValueError("paired positive/negative channels and final visible channel required")
@@ -77,22 +100,24 @@ def contributor_sums(gaussians, run, frame, pixel_weights, invariant_tolerance, 
         if depth_policy is not None:
             if depth_policy.get("depth_gate_policy", "not_behind") != "not_behind":
                 raise ValueError("per-pixel contributor policy requires not_behind semantics")
-            radii = torch.as_tensor(gaussians.radius_m, device="cuda")[ids]
             if depth_policy.get('depth_radius_policy', 'max_axis') == 'view_covariance':
                 from tools.farm_shaper_bridge.depth_evidence import view_depth_standard_deviation
                 radii = view_depth_standard_deviation(gaussians.scales[ids],
                     gaussians.quats[ids], view[0, 2, :3], run.meters_per_scene_unit)
+            else:
+                radii = torch.as_tensor(gaussians.radius_m, device="cuda")[ids]
             tolerance = radii * depth_policy["radius_tolerance_multiplier"]
             depth = np.array(np.load(frame.depth_path, mmap_mode="r"), np.float32, copy=True)
             if depth.shape != (h, w):
                 raise ValueError("observed depth and native pixel grid differ")
             observed = torch.as_tensor(depth, device="cuda")
+        output_ids = torch.arange(len(ids), device=ids.device) if packed_rows else ids
         gradient, = _extension().contributor_sums(
             meta["means2d"].contiguous(), meta["conics"].contiguous(),
-            meta["opacities"].contiguous(), ids, meta["isect_offsets"].contiguous(),
-            meta["flatten_ids"].contiguous(), torch.as_tensor(weights, device="cuda"),
+            meta["opacities"].contiguous(), output_ids, meta["isect_offsets"].contiguous(),
+            meta["flatten_ids"].contiguous(), device_weights,
             z, tolerance.contiguous(), observed, alpha.detach().contiguous(), last_ids[0],
-            gaussians.count, depth_policy is not None,
+            len(ids) if packed_rows else gaussians.count, depth_policy is not None,
             True if depth_policy is None else depth_policy.get('gate_positive', True),
             0. if depth_policy is None else depth_policy["depth_absolute_tolerance_m"],
             0. if depth_policy is None else depth_policy["depth_relative_tolerance"])
@@ -100,6 +125,8 @@ def contributor_sums(gaussians, run, frame, pixel_weights, invariant_tolerance, 
         if (error > invariant_tolerance or not bool(torch.isfinite(gradient).all())
                 or bool((gradient < 0).any())):
             raise RuntimeError(f"direct contributor/gsplat alpha invariant failed: {error}")
+    if packed_rows:
+        gradient = PackedContributors(gradient, ids, gaussians.count)
     if return_projection:
         projection = {key: meta[key].detach() for key in ("gaussian_ids", "means2d", "radii", "depths")}
         return gradient, alpha.detach(), error, projection

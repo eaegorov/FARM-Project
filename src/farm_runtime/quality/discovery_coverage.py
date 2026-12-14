@@ -58,6 +58,28 @@ def retained_views(source, frames, previous_path):
     return retained
 
 
+def camera_weights(frames, world_up):
+    """Gravity prior and pole tags, invariant to sensor naming and quarter turns."""
+    if world_up is None:
+        return {}, set()
+    up = np.asarray(world_up, float)
+    if up.shape != (3,) or not np.isfinite(up).all() or np.linalg.norm(up) < 1e-8:
+        raise ValueError("finite nonzero world-up required")
+    up = up / np.linalg.norm(up)
+    weights, poles = {}, set()
+    for name, frame in frames.items():
+        right, down, forward = up @ np.asarray(frame["T_world_cam"])[:3, :3]
+        elevation = abs(forward)
+        if elevation > .55:
+            poles.add(name)
+        roll = np.degrees(np.arctan2(right, down))
+        residual = abs((roll + 45) % 90 - 45)
+        weights[name] = (1.0 if elevation <= .45 else .5 if elevation <= .55 else .25)
+        if residual > 25:
+            weights[name] *= .5
+    return weights, poles
+
+
 def choose_views(
     visibility,
     group_timestamps,
@@ -67,6 +89,8 @@ def choose_views(
     target_timestamps=None,
     allow_sibling_views=False,
     retained=(),
+    camera_prior=None,
+    singleton_scores=None,
 ):
     """Maximize marginal best visible fraction, favoring weakly observed groups.
 
@@ -97,7 +121,10 @@ def choose_views(
     visibility = dict(visibility)
     for name in retained:
         visibility.setdefault(name, {})
-    weights = {g: 1 / len(ts) for g, ts in group_timestamps.items()}
+    view_weights, poles = camera_prior or ({}, set())
+    scores = singleton_scores or {}
+    weights = {g: (1 + scores.get(g, 0.) if len(ts) == 1 else 1 / len(ts))
+               for g, ts in group_timestamps.items()}
     candidates = {}
     for name, groups in visibility.items():
         timestamp = frame_timestamps[name]
@@ -128,12 +155,13 @@ def choose_views(
     selected, used_timestamps, selected_names = [], set(), set()
     for step in range(budget):
         gains = {
-            name: sum(
+            name: view_weights.get(name, 1.) * sum(
                 weights[g] * marginal(g, v, frame_timestamps[name])
                 for g, v in groups.items()
             )
             for name, groups in candidates.items()
             if name not in selected_names
+            and (name not in poles or len(selected_names & poles) < (step + 1) // 5)
             and (allow_sibling_views or frame_timestamps[name] not in used_timestamps)
         }
         if step < len(retained):
@@ -169,14 +197,15 @@ def choose_views(
     return selected, covered
 
 
-def explore_views(frames, observed, targeted, budget, *, allow_sibling_views=False):
+def explore_views(frames, observed, targeted, budget, *, allow_sibling_views=False, world_up=None):
     """Use unspent segmentation budget for new camera directions/positions.
 
     This supplies no visibility or foreground evidence. A new direction at an
     already observed timestamp may reveal new objects, but downstream timestamp
     aggregation still counts that physical capture only once.
     """
-    if type(budget) is not int or not 1 <= budget <= 24 or len(targeted) > budget:
+    maximum = 48 if world_up is not None else 24
+    if type(budget) is not int or not 1 <= budget <= maximum or len(targeted) > budget:
         raise ValueError("view budget must be in 1..24 and contain targeted views")
     selected_names = {r["name"] for r in targeted}
     if len(selected_names) != len(targeted) or not selected_names <= frames.keys():
@@ -199,8 +228,23 @@ def explore_views(frames, observed, targeted, budget, *, allow_sibling_views=Fal
         if norm < 1e-8:
             raise ValueError("nonzero camera viewing direction required")
         directions[name] = direction / norm
+    weights, poles = camera_weights(all_frames, world_up)
     reference = set(observed) | selected_names
     used_timestamps = {str(frames[n]["frame_id"]) for n in selected_names}
+    # Update nearest pose distances once per new reference, not once per pair
+    # per iteration. Keep insertion order and the explicit name tie break.
+    names = list(poses)
+    axes = np.array([directions[n] for n in names])
+    distances = np.full(len(names), np.inf)
+
+    def update(name):
+        delta = np.linalg.norm(centers - poses[name][:3, 3], axis=1) / scale
+        angle = np.arccos(np.clip(axes @ directions[name], -1, 1)) / np.pi
+        np.minimum(distances, delta + angle, out=distances)
+
+    for name in sorted(reference):
+        update(name)
+    index = {n: i for i, n in enumerate(names)}
     extra = []
     while len(targeted) + len(extra) < budget:
         scores = {}
@@ -209,12 +253,9 @@ def explore_views(frames, observed, targeted, budget, *, allow_sibling_views=Fal
                 not allow_sibling_views and str(frame["frame_id"]) in used_timestamps
             ):
                 continue
-            scores[name] = min(
-                np.linalg.norm(poses[name][:3, 3] - poses[other][:3, 3]) / scale
-                + np.arccos(np.clip(np.dot(directions[name], directions[other]), -1, 1))
-                / np.pi
-                for other in reference
-            )
+            if name in poles and len(reference & poles) >= (len(reference) + 1) // 5:
+                continue
+            scores[name] = distances[index[name]] * weights.get(name, 1.)
         if not scores or max(scores.values()) <= 1e-9:
             break
         name = max(scores, key=lambda n: (scores[n], n))
@@ -231,12 +272,13 @@ def explore_views(frames, observed, targeted, budget, *, allow_sibling_views=Fal
                 selection_reason="unspent_budget_camera_exploration",
             )
         )
+        update(name)
         reference.add(name)
         used_timestamps.add(ts)
     return extra
 
 
-def progressive_views(frames, budget, *, retained=()):
+def progressive_views(frames, budget, *, retained=(), world_up=None):
     """Extend a deterministic camera prefix, retaining explicitly supplied views.
 
     Pose diversity chooses observations, never object identity or confidence.
@@ -244,23 +286,28 @@ def progressive_views(frames, budget, *, retained=()):
     Colocated repeated captures fill remaining slots in source order only after
     all distinct camera positions/directions have been covered.
     """
-    if type(budget) is not int or not 1 <= budget <= 24:
-        raise ValueError("view budget must be an integer from 1 to 24")
+    maximum = 48 if world_up is not None else 24
+    if type(budget) is not int or not 1 <= budget <= maximum:
+        raise ValueError(f"view budget must be an integer from 1 to {maximum}")
     retained = list(retained)
     if len(retained) != len(set(retained)) or not set(retained) <= frames.keys():
         raise ValueError("unique retained views from the current source pool required")
     if len(retained) > budget:
         raise ValueError("view budget cannot discard retained observations")
-    selected = retained or list(frames)[:1]
+    weights, poles = camera_weights(frames, world_up)
+    if len(set(retained) & poles) > budget // 5:
+        raise ValueError("retained views exceed pole quota")
+    preferred = sorted((n for n in frames if n not in poles), key=lambda n: -weights.get(n, 1.))
+    selected = retained or preferred[:1]
     if not selected or len(selected) == budget:
         return selected
     remaining = {n: f for n, f in frames.items() if n not in selected}
     observed = {n: frames[n] for n in selected}
     extra = explore_views(
-        remaining, observed, [], budget - len(selected), allow_sibling_views=True
+        remaining, observed, [], budget - len(selected), allow_sibling_views=True, world_up=world_up
     )
     selected += [r["name"] for r in extra]
-    selected += [n for n in frames if n not in selected][: budget - len(selected)]
+    selected += [n for n in preferred if n not in selected][: budget - len(selected)]
     return selected
 
 
@@ -268,6 +315,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("geometry", "plan", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--world-up", nargs=3, type=float)
     parser.add_argument("--views", type=int, default=8)
     parser.add_argument("--explore-uncovered", action="store_true")
     parser.add_argument(
@@ -316,12 +364,15 @@ def main(argv=None):
         checked_file(source["source_image"])
     started = time.monotonic()
     rows, by_view, group_timestamps = [], {}, {}
+    scores = {}
     for group in inputs.geometry["groups"]:
         members, points, timestamps, _ = inputs.support(group)
         source_timestamps = set(timestamps)
         if len(source_timestamps) != group["independent_timestamps"]:
             raise ValueError("geometry group timestamp count mismatch")
         group_timestamps[group["id"]] = source_timestamps
+        if args.world_up and len(source_timestamps) == 1:
+            scores[group["id"]] = max(n.get("score", 0.) for n in members)
         candidates, _ = rank_views(
             points, np.ones(len(points), bool), source_timestamps, inputs, 1
         )
@@ -344,7 +395,8 @@ def main(argv=None):
         args.views,
         target_timestamps=args.target_timestamps,
         allow_sibling_views=args.allow_sibling_views,
-        retained=retained,
+        retained=retained, camera_prior=camera_weights(inputs.frames, args.world_up),
+        singleton_scores=scores,
     )
     targeted_count = len(selected)
     if args.explore_uncovered:
@@ -353,7 +405,7 @@ def main(argv=None):
             observed_frames,
             selected,
             args.views,
-            allow_sibling_views=args.allow_sibling_views,
+            allow_sibling_views=args.allow_sibling_views, world_up=args.world_up,
         )
     names = [row["name"] for row in selected]
     adaptive = dict(plan)

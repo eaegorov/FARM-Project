@@ -60,7 +60,7 @@ def load_cleanup_evidence(catalog, catalog_path):
     return evidence, refs
 
 
-def protected_evidence_rows(indices, members, evidence):
+def protected_evidence_rows(indices, members, evidence, *, purity_out=None):
     """Use one raw member's actual multiview support, never sums across aliases."""
     protected = np.zeros(len(indices), bool)
     for member in members:
@@ -77,6 +77,8 @@ def protected_evidence_rows(indices, members, evidence):
             source = positions[found]
             purity = item.positive_weight[source] / np.maximum(
                 item.positive_weight[source] + item.negative_weight[source], 1e-8)
+            if purity_out is not None:
+                purity_out[found] = np.maximum(purity_out[found], purity)
             # Each physical measurement must qualify on its own. Summing
             # source and virtual passes would count the same cameras twice.
             vetoed[found] |= item.negative_timestamps[source] > EVIDENCE_POLICY['maximum_negative_timestamps']
@@ -161,13 +163,14 @@ def export(catalog_path, output, *, protect_evidence=False):
                                                  for k in ('center_m','dimensions_m')):
             raise ValueError('stored OBB does not match exact native support')
         radii = np.exp(np.column_stack([ply.data[k][ids] for k in ('scale_0','scale_1','scale_2')]).astype(np.float64)).max(axis=1) * scale
-        protected = None
+        protected = purity = None
         if evidence is not None:
             members = row.get('object_family', {}).get('member_ids',
                 [row.get('source_group', {}).get('id', gid)])
-            protected = protected_evidence_rows(ids, members, evidence)
+            purity = np.zeros(len(ids))
+            protected = protected_evidence_rows(ids, members, evidence, purity_out=purity)
         removed, decision = remote_component_mask(xyz, radii, CONNECTION, POLICY,
-                                                  protected_rows=protected)
+                                                  protected_rows=protected, purity=purity)
         keep[sl] = ~removed
         record = dict(object_id=gid, label=row.get('label'), before=len(ids), **decision,
                       before_dimensions=box['dimensions_m'], after_dimensions=box['dimensions_m'])

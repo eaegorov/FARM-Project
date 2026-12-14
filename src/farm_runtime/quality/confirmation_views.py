@@ -360,6 +360,22 @@ def measure(args):
     )
 
 
+def registration_cohort(row, camera_rows, old_frames):
+    """Preserve the rig context that established trust for a reused view."""
+    timestamp = row["timestamp"]
+    if row["name"] in old_frames:
+        # Registration accepts/rejects the whole capture. Reducing a multi-family
+        # rig to one pair can invalidate an otherwise verified reused camera.
+        return [
+            name for name, frame in old_frames.items()
+            if str(frame["frame_id"]) == timestamp
+        ]
+    return sorted(
+        name for name, camera in camera_rows.items()
+        if camera["timestamp"] == timestamp and camera["family"] == row["family"]
+    )
+
+
 def plan_cameras(args):
     import re
     from farm_runtime.quality.confirmation_prefetch import consume
@@ -589,13 +605,7 @@ def plan_cameras(args):
     ]
     preparation = list(anchors)
     for row in selected:
-        preparation.extend(
-            sorted(
-                name
-                for name, c in camera_rows.items()
-                if c["timestamp"] == row["timestamp"] and c["family"] == row["family"]
-            )
-        )
+        preparation.extend(registration_cohort(row, camera_rows, old_frames))
     preparation = list(dict.fromkeys(preparation))
     (output / "preparation_names.txt").write_text("\n".join(preparation) + "\n")
     (output / "selected_names.txt").write_text(

@@ -162,6 +162,10 @@ class _MembershipRenderer:
         self.count = len(selections)
 
     def render(self, frame):
+        for predicted in self.render_device(frame):
+            yield predicted.cpu().numpy()
+
+    def render_device(self, frame):
         import torch
         from gsplat.cuda._wrapper import (
             fully_fused_projection, isect_tiles, isect_offset_encode,
@@ -191,7 +195,45 @@ class _MembershipRenderer:
                     begin, min(begin + 15, self.count), device='cuda')).float()
                 predicted, _ = rasterize_to_pixels(means, conics, feature, opacity,
                     w, h, tile, offsets, flat, backgrounds=None, packed=True, absgrad=False)
-                yield predicted[0].cpu().numpy()
+                yield predicted[0]
+
+
+def intersection_counts(projected, proposals):
+    """Exact binary intersections without moving all alpha maps to the CPU.
+
+    Every FP32 partial sum of binary products is an exact integer up to 2**24.
+    Split larger images before accumulating the block results as int64.
+    """
+    import torch
+
+    if (projected.dtype != torch.bool or proposals.dtype != torch.bool
+            or projected.ndim != 3 or proposals.ndim != 3
+            or projected.shape[:2] != proposals.shape[1:]):
+        raise ValueError("binary HWN memberships and MHW proposals required")
+    x = projected.flatten(0, 1)
+    y = proposals.flatten(1)
+    counts = torch.zeros((len(y), x.shape[1]), device=x.device, dtype=torch.int64)
+    with torch.autocast(x.device.type, enabled=False):
+        for start in range(0, len(x), 2**20):
+            block = slice(start, start + 2**20)
+            counts += (y[:, block].float() @ x[block].float()).long()
+    return counts
+
+
+def visible_memberships(renderer, frame, exclusions, alpha, masks):
+    import torch
+
+    with torch.inference_mode():
+        allowed = torch.as_tensor(~exclusions, device="cuda")
+        proposals = torch.as_tensor(np.stack([v[0] for v in masks.values()]), device="cuda")
+        layers, counts = [], []
+        for predicted in renderer.render_device(frame):
+            layer = (predicted >= alpha) & allowed[..., None]
+            counts.append(intersection_counts(layer, proposals))
+            layers.append(layer)
+        projected = torch.cat(layers, dim=2)
+        areas = projected.sum(dim=(0, 1)).cpu().numpy()
+        return projected, areas, torch.cat(counts, dim=1).cpu().numpy()
 
 
 def build_observation_evidence(catalog_path, catalog, geometry, bank, *, excluded_timestamps=()):
@@ -255,31 +297,25 @@ def build_observation_evidence(catalog_path, catalog, geometry, bank, *, exclude
         raise ValueError('Gaussian source row count mismatch')
     gaussians = lift.load_gaussians(ply, run.meters_per_scene_unit) if ids else None
     renderer = _MembershipRenderer(gaussians, run, [selections[i] for i in ids]) if ids else None
-    lookup = np.array([i.bit_count() for i in range(256)], np.uint8)
     witnesses, frame_rows = [], []
     alpha = config['heldout']['alpha_threshold']
     agreement, minimum_iou = .8, config['heldout']['minimum_median_iou']
     for image_id in sorted(masks_by_frame, key=lambda i: frames[i].source_image):
         frame = frames[image_id]
-        layers = []
-        for predicted in renderer.render(frame) if renderer is not None else ():
-            layers.extend((predicted[...,j] >= alpha) & ~exclusions[image_id]
-                          for j in range(predicted.shape[-1]))
         fitting = set()
-        if layers:
-            projected = np.asarray(layers)
-            areas = projected.sum(axis=(1, 2))
+        if renderer is not None:
+            masks = masks_by_frame[image_id]
+            projected, areas, intersections = visible_memberships(
+                renderer, frame, exclusions[image_id], alpha, masks)
             known = areas >= minimum_pixels
-            packed = np.packbits(projected.reshape(len(ids), -1), axis=1)
-            for signature, (raw, source) in masks_by_frame[image_id].items():
-                inter = lookup[packed & np.packbits(raw.ravel())].sum(axis=1)
+            for (signature, (raw, source)), inter in zip(masks.items(), intersections, strict=True):
                 coverage = inter / np.maximum(areas, 1)
                 iou = inter / np.maximum(areas + int(raw.sum()) - inter, 1)
                 fitting.update(ids[i] for i in np.flatnonzero(known & (coverage >= agreement) & (iou >= minimum_iou)))
                 contained = np.flatnonzero(known & (coverage >= agreement))
                 if len(contained) < 2:
                     continue
-                union = np.any(projected[contained], axis=0)
+                union = projected[..., contained.tolist()].any(dim=2).cpu().numpy()
                 joint_iou = float((union & raw).sum() / max(1, (union | raw).sum()))
                 if joint_iou >= minimum_iou:
                     witnesses.append(dict(source_name=frame.source_image,

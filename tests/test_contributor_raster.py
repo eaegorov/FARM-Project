@@ -133,3 +133,16 @@ def test_tangent_thin_foreground_is_not_background_in_two_source_views(tmp_path)
         assert new[0, 0] >= .012 and new[0, 1] < .01
         assert new[1, 1] >= .01
         assert new[1, 0] / new[1, :2].sum() < .55  # Wall cannot make a foreground claim.
+
+
+@pytest.mark.parametrize("shift", [0.0, 1000.0])
+def test_direct_packed_rows_preserve_full_scene_sums(tmp_path, shift):
+    from tools.farm_shaper_bridge.contributor_raster import contributor_sums
+
+    gs, run, frame = scene(tmp_path)
+    gs.means[:3, 0] += shift
+    weights = np.random.default_rng(42).random((32, 32, 7), dtype=np.float32)
+    original, _, _ = contributor_sums(gs, run, frame, weights, 2e-5)
+    packed, _, _ = contributor_sums(gs, run, frame, weights, 2e-5, packed_rows=True)
+    actual = packed.gather(torch.arange(gs.count, device='cuda'))
+    torch.testing.assert_close(actual, original, rtol=1e-5, atol=1e-5)

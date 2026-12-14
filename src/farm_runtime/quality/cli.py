@@ -10,6 +10,8 @@ ACTIONS = {
     "viewer": "viewer",
     "scene-profile": "scene_profile",
     "scene-catalog": "scene_catalog",
+    "scene-graph": "scene_graph",
+    "query-scene": "query_scene",
     "final-geometry": "final_geometry",
     "clean-native-support": "support_cleanup",
     "audit-region-semantics": "region_semantics",

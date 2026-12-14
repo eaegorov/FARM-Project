@@ -66,7 +66,7 @@ def is_floor_name(label):
     return False
 
 
-PROMPT = '''Inspect only the visible selected photograph pixels in each image. Gray is hidden background, not a physical material. These are two independent views of a candidate region; do not assume the region is an object. Name the actual selected region, not a nearby object excluded from it. Judge each image separately. Use building_surface only for visible floor, wall, ceiling or ground, not a mounted device, sign, cabinet, container, equipment, tabletop or walkway assembly. If uncertain use unclear. Never infer a whole object from a selected patch of floor beside it. Return ONLY JSON: {"views":[{"image_id":integer,"label":"short English name of selected region","role":"object|building_surface|unclear","surface":"floor|wall|ceiling|ground|none","confidence":"high|medium|low","reason":"one short sentence about selected visible pixels"}, ...]}. Include exactly the supplied image IDs. No old labels are provided.'''
+PROMPT = '''Inspect only the visible selected photograph pixels in each image. Gray is hidden background, not a physical material. These are two independent views of a candidate region; do not assume the region is an object. Name the actual selected region, not a nearby object excluded from it. Judge each image separately. Use building_surface for floors, walls, windows, columns, ceilings and ground including roads and paths. Use scene_context for vegetation. Use the exact role object and surface none for all equipment, appliances, furniture, vehicles, signs and tools. If uncertain use unclear. Never infer a whole object from a selected patch of floor beside it. Return ONLY JSON: {"views":[{"image_id":integer,"label":"short English name of selected region","role":"object|building_surface|scene_context|unclear","surface":"floor|wall|ceiling|ground|pillar|vegetation|none","confidence":"high|medium|low","reason":"one short sentence about selected visible pixels"}, ...]}. Include exactly the supplied image IDs. No old labels are provided.'''
 
 
 def validate_response(raw, ids):
@@ -84,7 +84,7 @@ def validate_response(raw, ids):
         if type(row['image_id']) is not int:
             raise ValueError('integer source image ID required')
         seen.append(row['image_id'])
-        if row['role'] not in ('object','building_surface','unclear') or row['surface'] not in ('floor','wall','ceiling','ground','none') or row['confidence'] not in ('high','medium','low'):
+        if row['role'] not in ('object','building_surface','scene_context','unclear') or row['surface'] not in ('floor','wall','ceiling','ground','pillar','vegetation','none') or row['confidence'] not in ('high','medium','low'):
             raise ValueError('invalid region-review enum')
         if any(not isinstance(row[k], str) or not row[k].strip() for k in ('label','reason')):
             raise ValueError('nonempty region-review text required')
@@ -93,7 +93,45 @@ def validate_response(raw, ids):
     return result
 
 
+CONTEXT_NOUNS = {
+    "ground": {"path", "sidewalk", "walkway", "trail", "road", "pavement", "asphalt",
+               "driveway", "street", "alley", "avenue", "soil", "dirt", "gravel"},
+    "pillar": {"pillar", "column", "post"},
+    "vegetation": {"vegetation", "tree", "trees", "bush", "bushes", "hedge", "foliage", "grass", "lawn"},
+    "wall": {"facade", "building", "window", "door"},
+    "ceiling": {"roof"},
+}
+
+
+def context_kind(label):
+    """Match head nouns with bounded modifiers, never embedded object names."""
+    if not isinstance(label, str):
+        return None
+    words = label.lower().replace("-", " ").replace("_", " ").split()
+    if not words:
+        return None
+    if words[-1] in ("surface", "region") and len(words) > 1:
+        words.pop()
+    modifiers = BUILDING_MODIFIERS | {"palm", "pine", "green", "support", "structural", "tree"}
+    if len(words) <= 4 and all(w in modifiers for w in words[:-1]):
+        for kind, terms in CONTEXT_NOUNS.items():
+            if words[-1] in terms:
+                return kind
+    return None
+
+
+def suspicious_region(obj):
+    dims = (obj.get("observed_obb") or {}).get("dimensions_m", [])
+    labels = [obj.get("label"), *obj.get("candidate_labels", [])]
+    return (max(dims, default=0) > 4.5 or any(
+        context_kind(label) or any(is_building_surface_name(label, kind)
+                                   for kind in ("floor", "wall", "ceiling"))
+        for label in labels))
+
+
 def is_building_surface_name(label, surface):
+    if context_kind(label) == surface:
+        return True
     if surface in ('floor', 'ground'):
         return is_floor_name(label)
     if surface not in ('wall', 'ceiling') or not isinstance(label, str) or len(label) > 120:
@@ -110,8 +148,9 @@ def is_building_surface_name(label, surface):
 def confirmed_surface(views, response):
     if len(views) != 2 or len({v['physical_timestamp'] for v in views}) != 2:
         return None
-    if any(not np.isfinite(v['mask_fraction']) or not MINIMUM_IMAGE_FRACTION <= v['mask_fraction'] <= 1
-           for v in views):
+    triggered = all(v.get('size_or_label_review') is True for v in views)
+    if any(not np.isfinite(v['mask_fraction']) or not 0 < v['mask_fraction'] <= 1
+           or (not triggered and v['mask_fraction'] < MINIMUM_IMAGE_FRACTION) for v in views):
         return None
     if response.get('validation_error') or not response.get('parsed'):
         return None
@@ -119,7 +158,7 @@ def confirmed_surface(views, response):
         parsed = validate_response(json.dumps(response['parsed']), [v['image_id'] for v in views])
     except (TypeError, ValueError, KeyError):
         return None
-    if not all(v['role'] == 'building_surface'
+    if not all(v['role'] == ('scene_context' if v['surface'] == 'vegetation' else 'building_surface')
                and v['confidence'] == 'high'
                and is_building_surface_name(v['label'], v['surface'])
                for v in parsed['views']):
@@ -135,7 +174,7 @@ def route_floor(views, response):
 
 
 def context_record(obj, surface):
-    if surface not in ('floor', 'wall', 'ceiling'):
+    if surface not in ('floor', 'wall', 'ceiling', 'pillar', 'vegetation', 'ground'):
         raise ValueError('independently confirmed building surface required')
     return dict(object_id=obj['object_id'], role='scene_surface_hypothesis',
                 label=f'{surface} region', caption=f'The selected region covers part of the {surface}.',
@@ -169,7 +208,12 @@ def observations(catalog, path):
                       mask_fraction=float(masks[fid].mean()), source_name=frames[fid]['name'],
                       source=frames[fid]['source'], masks=sources[fid]) for fid in chosen]
         images = []
-        eligible = len(views) == 2 and all(v['mask_fraction'] >= MINIMUM_IMAGE_FRACTION for v in views)
+        triggered = suspicious_region(obj)
+        if triggered:
+            for view in views:
+                view['size_or_label_review'] = True
+        eligible = len(views) == 2 and (
+            triggered or all(v['mask_fraction'] >= MINIMUM_IMAGE_FRACTION for v in views))
         if eligible:
             for fid in chosen:
                 turns = frames[fid]['applied_quarter_turns']
@@ -216,6 +260,7 @@ def export(catalog_path, model_path, output):
     output.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.region-audit-',dir=output.parent) as tmp:
         stage=Path(tmp)/'result';stage.mkdir();(stage/'views').mkdir()
+        requests = []
         for obj,views,images,source in observations(catalog,catalog_path):
             audit=dict(object_id=obj['object_id'],views=views,source_native_input=source,
                        selected_for_review=bool(images),routed_to_context=False)
@@ -226,12 +271,23 @@ def export(catalog_path, model_path, output):
                 if reviewer is None:
                     from farm_runtime.semantic_refinement import LocalObjectReviewer
                     reviewer=LocalObjectReviewer(model_path)
-                answer=reviewer.ask(PROMPT,images,[v['image_id'] for v in views],validate_response,max_new_tokens=330)
-                audit['response']=answer;audit['routed_to_context']=route_floor(views,answer)
-                if audit['routed_to_context']:
-                    routed.append(obj['object_id'])
-                    surfaces[obj['object_id']] = confirmed_surface(views, answer)
+                requests.append((audit, dict(prompt=PROMPT, images=images,
+                                             image_ids=[v["image_id"] for v in views])))
             reviews.append(audit)
+        batch = int(os.environ.get("FARM_VLM_BATCH_SIZE", "1"))
+        if not 1 <= batch <= 8:
+            raise ValueError("review batch must be in 1..8")
+        for start in range(0, len(requests), batch):
+            audits, group = zip(*requests[start:start + batch])
+            answers = (reviewer.ask_many(group, validate_response, max_new_tokens=330)
+                       if batch > 1 else [reviewer.ask(PROMPT, group[0]["images"],
+                          group[0]["image_ids"], validate_response, max_new_tokens=330)])
+            for audit, answer in zip(audits, answers, strict=True):
+                kind = confirmed_surface(audit["views"], answer)
+                audit.update(response=answer, routed_to_context=kind is not None)
+                if kind:
+                    routed.append(audit["object_id"])
+                    surfaces[audit["object_id"]] = kind
         retained,context=partition(catalog,bank,routed)
         context_rows=[]
         for obj in result['objects']:

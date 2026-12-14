@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from farm_runtime import input_registration as registration
 
@@ -19,8 +20,9 @@ class View:
     cy: float = 0.0
 
 
+@pytest.mark.parametrize('workers', [1, 3])
 def test_registration_omits_whole_bad_timestamp_and_reprojects_sparse_geometry(
-    monkeypatch,
+    monkeypatch, workers,
 ):
     views = [
         View(str(i), np.eye(4), np.eye(4), np.array([[10.0, 0.0]]), np.array([2.0]))
@@ -51,6 +53,7 @@ def test_registration_omits_whole_bad_timestamp_and_reprojects_sparse_geometry(
         [(2, 2, np.eye(3))] * 4,
         list(range(4)),
         scale=2.0,
+        match_workers=workers,
         read_source=lambda *a: np.full((2, 2, 3), [10, 20, 30], dtype=np.uint8),
         render=lambda *a: (np.zeros((2, 2, 3)), np.ones((2, 2)), np.ones((2, 2))),
     )

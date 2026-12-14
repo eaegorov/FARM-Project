@@ -377,7 +377,34 @@ def vertex_float_columns(vertex: np.ndarray, names: Sequence[str]) -> np.ndarray
     return np.column_stack([vertex[name] for name in names]).astype(np.float32)
 
 
+_GAUSSIAN_CACHE = None
+
+
 def load_gaussians(path: Path, device: Any, sh_degree: int) -> dict[str, Any]:
+    global _GAUSSIAN_CACHE
+    if os.environ.get("FARM_PROCESS_GAUSSIAN_CACHE") != "1":
+        return _load_gaussians(path, device, sh_degree)
+    from farm_runtime.file_fingerprints import file_sha256
+    import torch
+
+    key = (str(path.resolve()), file_sha256(path, cache_dir=os.environ.get('FARM_RUN_FINGERPRINT_CACHE')), str(device), sh_degree)
+    host_key = (*key[:2], "cpu", sh_degree)
+    if _GAUSSIAN_CACHE is not None and _GAUSSIAN_CACHE[0] in (key, host_key):
+        cached_key, data, versions = _GAUSSIAN_CACHE
+        if any(data[k]._version != n for k, n in versions.items()):
+            raise RuntimeError("cached renderer inputs were modified")
+        if cached_key == key:
+            return data.copy()
+        with torch.inference_mode(False):
+            data = {k: v.to(device) if torch.is_tensor(v) else v for k, v in data.items()}
+    else:
+        with torch.inference_mode(False):
+            data = _load_gaussians(path, device, sh_degree)
+    _GAUSSIAN_CACHE = key, data, {k: v._version for k, v in data.items() if torch.is_tensor(v)}
+    return data.copy()
+
+
+def _load_gaussians(path: Path, device: Any, sh_degree: int) -> dict[str, Any]:
     try:
         import torch
         from plyfile import PlyData
@@ -1183,6 +1210,7 @@ def run(args: argparse.Namespace) -> int:
                 views, identities, geometries, source_paths, scale=args.meters_per_scene_unit,
                 render=lambda view, K, width, height: render_gaussians(gaussians, view, K, width, height, args, device),
                 read_source=read_source,
+                match_workers=4 if os.environ.get('FARM_GPU_DESCRIPTOR_MATCH') == '1' else 1,
             )
             atomic_write_json(qa_dir / "camera_registration.json", registration)
             if len(retained) < max(3, int(np.ceil(.8 * len(identities)))):

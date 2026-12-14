@@ -13,6 +13,17 @@ import tempfile
 import hashlib
 
 
+_MODELS = {}
+
+
+def _cached(name, descriptor, factory):
+    if os.environ.get("FARM_PROCESS_MODEL_CACHE") != "1":
+        return factory()
+    if name not in _MODELS or _MODELS[name][0] != descriptor:
+        _MODELS[name] = (descriptor, factory())
+    return _MODELS[name][1]
+
+
 def _text_embeddings(model, names, text_path, provenance, cache_dir):
     import numpy as np
     import torch
@@ -37,7 +48,8 @@ def _text_embeddings(model, names, text_path, provenance, cache_dir):
                         key=key, hit=True, path=str(path))
         except (OSError, ValueError, KeyError):
             pass
-    model.model.clip_model = MobileCLIPTS(torch.device('cuda:0'), str(text_path))
+    model.model.clip_model = _cached("text", (str(text_path), provenance),
+                                     lambda: MobileCLIPTS(torch.device("cuda:0"), str(text_path)))
     embeddings = model.model.get_text_pe(names, cache_clip_model=True)
     del model.model.clip_model
     if path is not None:
@@ -90,6 +102,12 @@ def soft_mask_predictor():
     return ModernSoftMaskPredictor
 
 
+def detector_template(checkpoint):
+    from ultralytics import YOLOE
+    from farm_runtime.quality_baseline import describe_file
+    return _cached("detector", describe_file(checkpoint), lambda: YOLOE(str(checkpoint)))
+
+
 def load_text_model(checkpoint, vocabulary, model_root):
     """Resolve both image and text weights explicitly; never download implicitly."""
     import gc
@@ -100,14 +118,18 @@ def load_text_model(checkpoint, vocabulary, model_root):
 
     if Version(ultralytics.__version__) < Version("8.4.0"):
         raise ValueError("modern YOLOE requires a separate Ultralytics >=8.4 runtime")
-    from ultralytics import YOLOE
     from ultralytics.nn import text_model as text_backend, tasks as model_backend
 
     checkpoint = Path(checkpoint).resolve(strict=True)
     names = [s.strip() for s in Path(vocabulary).read_text().splitlines() if s.strip()]
     if not names:
         raise ValueError("nonempty YOLOE vocabulary required")
-    model = YOLOE(str(checkpoint)).to("cuda:0")
+    # set_classes and the predictor both mutate YOLOE. Share only a pristine
+    # CPU template, never a fused predictor or the previous stage's vocabulary.
+    import copy
+    template = detector_template(checkpoint)
+    model = (copy.deepcopy(template) if os.environ.get("FARM_PROCESS_MODEL_CACHE") == "1"
+             else template).to("cuda:0")
     if model.task != "segment":
         raise ValueError("YOLOE segmentation checkpoint required")
     text_variant = getattr(model.model, "text_model", "mobileclip:blt")

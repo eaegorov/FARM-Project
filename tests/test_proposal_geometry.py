@@ -325,3 +325,22 @@ def test_depth_consistent_proximity_preserves_unknown_and_scope_conflicts():
         elif condition == "same_frame":
             nodes[1]["frame"] = "a"
         assert associate(nodes, frames, policy)[0] == [[0], [1]]
+
+
+def test_hybrid_recovers_one_sided_view_but_not_alias_or_conflict():
+    nodes, frames = cropped_plane()
+    for item in nodes:
+        item["descriptor"] = np.array([1., 0.])
+    groups, evidence = associate(nodes, frames)
+    assert groups == [[0, 1]]
+    assert evidence["mutual_edges"][0]["reason"] == "visual_partial_support"
+    nodes[1]["timestamp"] = nodes[0]["timestamp"]
+    assert associate(nodes, frames)[0] == [[0], [1]]
+    nodes[1]["timestamp"] = "b"
+    nodes[1]["descriptor"] = np.array([0., 1.])
+    assert associate(nodes, frames)[0] == [[0], [1]]
+    nodes[1]["descriptor"] = nodes[0]["descriptor"]
+    nodes[0]["mask"] = np.zeros_like(nodes[0]["mask"])
+    groups, evidence = associate(nodes, frames)
+    assert groups == [[0], [1]]
+    assert evidence["candidate_pairs"][0]["reason"] == "visible_mask_conflict"
